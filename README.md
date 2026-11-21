@@ -34,7 +34,7 @@ macOS 应用已进行完整 ad-hoc 签名，避免因 Electron 临时签名不�
 
 ```bash
 # 源码模式
-npm run dev --show-window
+npm run dev -- --show-window
 
 # Windows PowerShell（等价的环境变量写法）
 $env:DOUBAO_SHOW_WINDOW = "1"
@@ -50,7 +50,7 @@ open -a "豆包账号池接口服务" --args --show-window
 - `--show-window` 与环境变量 `DOUBAO_SHOW_WINDOW=1`（或 `true`）作用相同，任一命中即显示主窗口。
 - 显示界面后点击关闭按钮即正常退出，接口服务与后台任务随之停止。
 - 后台模式下没有窗口可关闭，用 `Ctrl+C`（源码模式）或任务管理器结束进程。
-- 已有后台实例时，带 `--show-window` 再启动一次会唤起该实例的界面；不带参数的重复启动保持静默。源码模式下参数经环境变量转发，无法传给已运行的实例，需先 `Ctrl+C` 停止再带参数启动。
+- 已有实例在后台运行时受单实例锁限制，再次启动不会改变它的窗口状态：需要先停止当前实例，再带参数启动。
 
 日常作为接口服务使用时保持默认后台启动即可，不必显示界面。
 
