@@ -135,6 +135,10 @@ const RECOVERY_VIDEO_PROBE_MS = 6000;
 const COMPOSER_WAIT_MS = 10000;
 // 点「新对话」后等地址切走的窗口：切不过来也只是回到旧行为，不需要太长。
 const NEW_CONVERSATION_WAIT_MS = 8000;
+// 打开 /chat 后等豆包恢复到「上次会话」的窗口：账号历史会话多/网络慢时，固定 2.5s
+// 的等待不足以让豆包完成「/chat → /chat/<id>」的客户端跳转。稍后旧会话被异步恢复，
+// 本次提示词会被追加到旧会话里（多个视频共用一个会话，历史恢复抓到旧视频）。
+const CONVERSATION_RECOVERY_WAIT_MS = 6000;
 
 // 二次确认的回复词、宽限期与重试上限都在 doubao-page-state.ts
 // （DOUBAO_GENERATION_CONFIRM_REPLY / shouldSendGenerationConfirmation）。
@@ -951,9 +955,16 @@ async function fillPrompt(win: BrowserWindow, prompt: string) {
  * 找不到入口就让整批任务直接失败。
  */
 async function startNewConversation(win: BrowserWindow) {
-  const beforeUrl = win.webContents.getURL();
-  // 地址里本来就没有会话 id（停在空白新会话）时不用再点。
-  if (!extractDoubaoConversationUrl(beforeUrl)) return;
+  const initialUrl = win.webContents.getURL();
+
+  // 豆包是 SPA：打开入口 /chat 后，客户端会异步恢复到「上次会话」，URL 从 /chat 跳到
+  // /chat/<id>。历史会话多、网络慢的账号这个跳转会晚于脚本到达，此时 URL 仍是 /chat
+  // （无会话 id）。若按「无会话 id 就早退」判断，会误以为已停在空白新会话；等豆包稍后
+  // 恢复出旧会话，本次提示词就被追加到旧会话里，多个任务共用一个会话，历史恢复会拿到
+  // 旧视频（本次结果抓错）。因此先有界等待会话恢复：出现会话 id 即点「新对话」切走；
+  // 超时仍无 id 才认为确实停在空白新会话，安全早退。
+  const beforeUrl = await waitForRecoveredConversation(win, initialUrl);
+  if (!beforeUrl) return;
 
   // 「下载豆包工作」这类浮层会盖住侧边栏，先关掉再点。
   await dismissDoubaoDesktopDownloadPrompt(win).catch(() => undefined);
@@ -977,6 +988,30 @@ async function startNewConversation(win: BrowserWindow) {
   } catch {
     // 侧边栏没找到入口或地址没变：保持旧行为继续提交。
   }
+}
+
+/**
+ * 有界等待豆包恢复到「上次会话」，返回恢复后的会话全地址。
+ *
+ * 打开 /chat 后豆包客户端会异步把 URL 从 /chat 跳到 /chat/<id>（上次会话）。立即按
+ * 「当前 URL 有没有会话 id」判断会误伤还处在恢复中的页面：URL 此刻还是 /chat，看似
+ * 空白新会话，稍后才被豆包跳到旧会话。返回 null 表示等待期内 URL 始终没有会话 id
+ * （确实停在空白新会话，或该账号没有历史会话）。
+ */
+async function waitForRecoveredConversation(
+  win: BrowserWindow,
+  initialUrl: string
+): Promise<string | null> {
+  // 当前已经是会话地址（入口直接配了 /chat/<id>，或打开后立即恢复）时直接返回。
+  if (extractDoubaoConversationUrl(initialUrl)) return initialUrl;
+
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < CONVERSATION_RECOVERY_WAIT_MS) {
+    const current = win.webContents.getURL();
+    if (extractDoubaoConversationUrl(current)) return current;
+    await wait(250);
+  }
+  return null;
 }
 
 /**
