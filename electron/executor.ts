@@ -880,6 +880,11 @@ async function setFileInputs(win: BrowserWindow, filePaths: string[]) {
 }
 
 async function fillPrompt(win: BrowserWindow, prompt: string) {
+  // 豆包聊天输入框（tiptap/ProseMirror）会把 insertText / 粘贴内容里的换行当作「回车提交」：
+  // 拟人打字进行到含换行的分段时消息即被中途发出，剩余文字残留在输入框
+  // （doubao-c6d8113a12c047f9：聊天区已出现半截提示词 + AI 参数确认，输入框残留后半段）。
+  // 提示词在填写层统一单行化，检测侧（expectedSignature）同步用同一份文本。
+  const typedPrompt = prompt.replace(/\s*\n+\s*/g, "，").trim();
   const target = await waitForComposerTarget(win);
 
   if (!target) {
@@ -892,14 +897,16 @@ async function fillPrompt(win: BrowserWindow, prompt: string) {
       label: humanized ? "humanizedTyping" : "insertText",
       run: async () => {
         await sendMouseClick(win, target.x, target.y);
+        // 点击可能被输入框底部工具条抢走焦点，强制聚焦回编辑器再敲键盘。
+        await focusComposerEditor(win);
         await sendKeyboard(win, "A", ["control"], 100);
         await sendKeyboard(win, "A", ["meta"], 100);
         await sendKeyboard(win, "Backspace", undefined, 100);
         if (humanized) {
           // 分段拟人打字：逐段可信 IME 提交 + 段间停顿，避免整段瞬间注入。
-          await typePromptHumanly(win, prompt);
+          await typePromptHumanly(win, typedPrompt);
         } else {
-          await win.webContents.insertText(prompt);
+          await win.webContents.insertText(typedPrompt);
         }
         await wait(900);
       }
@@ -908,13 +915,14 @@ async function fillPrompt(win: BrowserWindow, prompt: string) {
       label: "clipboardPaste",
       run: async () => {
         const before = clipboard.readText();
-        clipboard.writeText(prompt);
+        clipboard.writeText(typedPrompt);
         await sendMouseClick(win, target.x, target.y);
+        await focusComposerEditor(win);
         await sendKeyboard(win, "A", ["control"], 100);
         await sendKeyboard(win, "A", ["meta"], 100);
         await sendKeyboard(win, "Backspace", undefined, 100);
         await sendKeyboard(win, "V", ["meta"], 900);
-        if (clipboard.readText() === prompt) {
+        if (clipboard.readText() === typedPrompt) {
           clipboard.writeText(before);
         }
       }
@@ -922,7 +930,7 @@ async function fillPrompt(win: BrowserWindow, prompt: string) {
     {
       label: "domInput",
       run: async () => {
-        await setComposerTextDirectly(win, prompt);
+        await setComposerTextDirectly(win, typedPrompt);
         await wait(900);
       }
     }
@@ -932,13 +940,13 @@ async function fillPrompt(win: BrowserWindow, prompt: string) {
   for (const attempt of attempts) {
     tried.push(attempt.label);
     await attempt.run();
-    const diagnostics = await inspectComposer(win, prompt);
+    const diagnostics = await inspectComposer(win, typedPrompt);
     // 只凭 DOM 里能看到提示词还不够：若页面存在发送按钮但全部处于不可用状态，
     // 说明编辑器的内部状态没有注册这段文本（DOM 与编辑器模型不一致），继续尝试下一种写入方式。
     if (diagnostics.promptPresent && isComposerSendable(diagnostics)) return;
   }
 
-  const diagnostics = await inspectComposer(win, prompt);
+  const diagnostics = await inspectComposer(win, typedPrompt);
   throw new Error(`豆包输入框没有真正接收本次提示词（已尝试 ${tried.join("、")}；${formatComposerDiagnostics(diagnostics)}）`);
 }
 
@@ -1084,6 +1092,70 @@ function isComposerSendable(input: Awaited<ReturnType<typeof inspectComposer>>) 
   return input.sendCandidates === 0 || input.enabledSendCandidates > 0;
 }
 
+/**
+ * 页面侧「输入框编辑器」探测脚本片段：注入脚本开头拼接 `COMPOSER_EDITOR_PROBE` 后即可使用
+ * listComposerEditors / pickComposerEditor / readComposerText。
+ *
+ * 豆包输入框可能是 textarea，也可能是 contenteditable div，且 contenteditable 取值
+ * 会随版本在 "" / "true" / "plaintext-only" 间变化。严格只匹配 [contenteditable="true"]
+ * 的旧选择器看不见普通聊天输入框的编辑器（doubao-81970468bd2144df：二次确认回复
+ * 三种写入方式全部判失败，但提示词实际已能输入），所有需要定位输入框的注入脚本
+ * 统一走这里，不要各自手写选择器。
+ */
+const COMPOSER_EDITOR_PROBE = `
+  const EDITABLE_SELECTOR = ${JSON.stringify(COMPOSER_EDITABLE_SELECTOR)};
+  const isEditableElement = (el) => {
+    if (!el || !el.tagName) return false;
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") return true;
+    if (el.getAttribute && el.getAttribute("contenteditable") === "false") return false;
+    return el.isContentEditable === true || el.getAttribute("role") === "textbox";
+  };
+  const isElementVisible = (el) => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return rect.width > 4 && rect.height > 4 && style.visibility !== "hidden" && style.display !== "none";
+  };
+  const listComposerEditors = () => Array.from(document.querySelectorAll(EDITABLE_SELECTOR))
+    .filter((el) => isElementVisible(el) && !el.disabled && !el.readOnly && isEditableElement(el))
+    .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+  const pickComposerEditor = () => {
+    const editors = listComposerEditors();
+    const active = document.activeElement;
+    if (active) {
+      const hit = editors.find((el) => el === active || el.contains(active));
+      if (hit) return hit;
+    }
+    return editors[0] || null;
+  };
+  const readComposerText = (editor) => editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement
+    ? editor.value
+    : (editor?.innerText || editor?.textContent || "");
+`;
+
+/**
+ * 点击定位到输入框后强制把编辑器重新聚焦。
+ *
+ * 聊天输入框的矩形把底部工具条 chips（对话/项目/视频生成/…）包在里面，按矩形
+ * 中心点击会落在 chip 上、把焦点偷成一个普通 div，后续 insertText/粘贴全部落空。
+ * 点击后用 DOM focus 兜底，保证键盘输入落进编辑器。
+ */
+async function focusComposerEditor(win: BrowserWindow) {
+  // probe 必须收在 IIFE 内部：顶层 const 声明会驻留页面全局词法环境，
+  // 同一会话第二次执行本脚本（换 attempt / 补发二次确认）会抛
+  // SyntaxError「Identifier 'EDITABLE_SELECTOR' has already been declared」，
+  // executeJavaScript 只报笼统「Script failed to execute」（doubao-29b2027db4164632）。
+  return runPageScript<boolean>(win, `
+    (() => {
+      ${COMPOSER_EDITOR_PROBE}
+      const editor = pickComposerEditor();
+      if (!editor) return false;
+      editor.focus();
+      const active = document.activeElement;
+      return active === editor || Boolean(active && editor.contains(active));
+    })()
+  `);
+}
+
 async function findComposerTarget(win: BrowserWindow) {
   return runPageScript<{ x: number; y: number; debug: string } | null>(win, `
     (() => {
@@ -1120,7 +1192,10 @@ async function findComposerTarget(win: BrowserWindow) {
       el.focus();
       return {
         x: Math.round(candidate.rect.left + Math.min(120, candidate.rect.width * 0.25)),
-        y: Math.round(candidate.rect.top + candidate.rect.height / 2),
+        // 点文本区顶部（光标行）而不是矩形垂直中心：聊天输入框的矩形把底部
+        // 工具条 chips（对话/项目/视频生成/…）包在里面，按中心点击会落在
+        // chip 上把焦点偷走，键盘输入全部落空（doubao-81970468bd2144df）。
+        y: Math.round(candidate.rect.top + Math.min(24, candidate.rect.height / 2)),
         debug: candidate.label || el.tagName.toLowerCase()
       };
     })()
@@ -1183,19 +1258,16 @@ async function describeComposerCandidates(win: BrowserWindow) {
 }
 
 async function setComposerTextDirectly(win: BrowserWindow, prompt: string) {
+  // probe 必须收在 IIFE 内部：顶层 const 声明会驻留页面全局词法环境，
+  // 第二次执行本脚本会抛 SyntaxError「Identifier has already been declared」。
   return runPageScript<boolean>(win, `
     (() => {
+      ${COMPOSER_EDITOR_PROBE}
       const prompt = ${JSON.stringify(prompt)};
-      const visible = (el) => {
+      const editor = listComposerEditors().find((el) => {
         const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 20 && rect.height > 20 && style.visibility !== "hidden" && style.display !== "none";
-      };
-      const editableSelector = 'textarea, [contenteditable="true"], [role="textbox"], input[type="text"]';
-      const editables = Array.from(document.querySelectorAll(editableSelector))
-        .filter((el) => visible(el) && !el.disabled && !el.readOnly)
-        .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-      const editor = editables[0];
+        return rect.width > 20 && rect.height > 20;
+      });
       if (!editor) return false;
 
       editor.focus();
@@ -1837,19 +1909,9 @@ async function isPromptMovedToChat(win: BrowserWindow, prompt: string) {
   return runPageScript<boolean>(win, `
     (() => {
       const isPromptMovedOutOfComposer = ${isPromptMovedOutOfComposer.toString()};
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 4 && rect.height > 4 && style.visibility !== "hidden" && style.display !== "none";
-      };
-      const editableSelector = 'textarea, [contenteditable="true"], [role="textbox"], input[type="text"]';
-      const editables = Array.from(document.querySelectorAll(editableSelector))
-        .filter((el) => visible(el) && !el.disabled && !el.readOnly)
-        .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-      const editor = editables[0];
-      const editorText = editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement
-        ? editor.value
-        : (editor?.innerText || editor?.textContent || "");
+      ${COMPOSER_EDITOR_PROBE}
+      const editor = pickComposerEditor();
+      const editorText = readComposerText(editor);
       const pageText = (document.body?.innerText || "").replace(/\\s+/g, " ").trim();
       return isPromptMovedOutOfComposer({
         pageText,
@@ -1953,21 +2015,11 @@ async function inspectComposer(win: BrowserWindow, expectedPrompt = "") {
         const normalized = normalizeComparableText(expectedPrompt);
         return normalized.slice(0, Math.min(42, Math.max(12, normalized.length)));
       })();
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 4 && rect.height > 4 && style.visibility !== "hidden" && style.display !== "none";
-      };
-      const editableSelector = 'textarea, [contenteditable="true"], [role="textbox"], input[type="text"]';
+      ${COMPOSER_EDITOR_PROBE}
+      const editor = pickComposerEditor();
+      const editorText = readComposerText(editor);
+      const visible = isElementVisible;
       const active = document.activeElement;
-      const activeEditable = active?.closest?.(editableSelector);
-      const editables = Array.from(document.querySelectorAll(editableSelector))
-        .filter((el) => visible(el) && !el.disabled && !el.readOnly)
-        .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-      const editor = activeEditable && visible(activeEditable) ? activeEditable : editables[0];
-      const editorText = editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement
-        ? editor.value
-        : (editor?.innerText || editor?.textContent || "");
       const sendNodes = Array.from(document.querySelectorAll('button, [role="button"], [aria-label], [title]'))
         .filter((el) => visible(el))
         .filter((el) => /发送|提交|send/i.test([
@@ -2006,12 +2058,8 @@ async function findComposerSendButtonPoint(win: BrowserWindow) {
         const style = getComputedStyle(el);
         return rect.width > 4 && rect.height > 4 && style.visibility !== "hidden" && style.display !== "none";
       };
-      const editableSelector = 'textarea, [contenteditable="true"], [role="textbox"], input[type="text"]';
-      const activeEditable = document.activeElement?.closest?.(editableSelector);
-      const editables = Array.from(document.querySelectorAll(editableSelector))
-        .filter((el) => visible(el) && !el.disabled && !el.readOnly)
-        .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-      const editor = activeEditable && visible(activeEditable) ? activeEditable : editables[0];
+      ${COMPOSER_EDITOR_PROBE}
+      const editor = pickComposerEditor();
       if (!editor) return null;
 
       const editorRect = editor.getBoundingClientRect();
@@ -3644,7 +3692,25 @@ function postCallback(request: ApiRequest) {
 }
 
 async function runPageScript<T>(win: BrowserWindow, script: string) {
-  return win.webContents.executeJavaScript(script, true) as Promise<T>;
+  // 注意：不能用 `(async () => { return await (${script}); })()` 这类表达式包装脚本！
+  // 注入脚本（如拼接 COMPOSER_EDITOR_PROBE 后的）展开是多条语句（const 声明 + IIFE），
+  // 括号内只允许单个表达式，会导致整个包装脚本语法错误——executeJavaScript 无法编译、
+  // 直接 reject「Script failed to execute」，且包装内部的 catch 根本不执行，丢失所有诊断信息。
+  // （doubao-5957ca99e28e47d3：填写提示词后 0.8 秒即失败的根因。）
+  const preview = script.replace(/\s+/g, " ").trim().slice(0, 140);
+  let lastDetail = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await win.webContents.executeJavaScript(script, true) as Promise<T>;
+    } catch (error) {
+      lastDetail = error instanceof Error ? error.message : String(error);
+      // 页面提交/会话切换（SPA 导航）期间 executeJavaScript 会以笼统文案 reject，
+      // 属于瞬态失败：稍候重试吸收掉（doubao-c6d8113a12c047f9）。
+      if (!/Script failed to execute/i.test(lastDetail) || attempt === 2) break;
+      await wait(500);
+    }
+  }
+  throw new Error(`页面脚本执行失败 [${preview}]：${lastDetail}`);
 }
 
 async function getPageText(win: BrowserWindow) {
