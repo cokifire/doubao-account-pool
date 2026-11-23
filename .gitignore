@@ -18,6 +18,8 @@ Thumbs.db
 .env.*
 !.env.example
 
+.dev.pid
+
 uploads/
 tmp/
 temp/
