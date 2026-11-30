@@ -22,10 +22,12 @@ if (process.platform === "win32") {
 
 function isAlive(pid) {
   if (process.platform === "win32") {
+    // tasklist /FI 无论是否匹配，退出码都可能为 0，不能只看 status。
+    // 匹配到进程时输出会包含该 PID；未匹配时输出为「没有运行的任务…」提示。
     const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/NH"], {
-      stdio: "ignore"
+      encoding: "utf8"
     });
-    return r.status === 0;
+    return r.status === 0 && r.stdout.includes(String(pid));
   }
   try {
     process.kill(pid, 0);

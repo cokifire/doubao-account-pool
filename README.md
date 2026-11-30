@@ -49,7 +49,8 @@ open -a "豆包账号池接口服务" --args --show-window
 
 - `--show-window` 与环境变量 `DOUBAO_SHOW_WINDOW=1`（或 `true`）作用相同，任一命中即显示主窗口。
 - 显示界面后点击关闭按钮即正常退出，接口服务与后台任务随之停止。
-- 后台模式下没有窗口可关闭，用 `Ctrl+C`（源码模式）或任务管理器结束进程。
+- 后台模式下没有窗口可关闭，源码模式用 `npm stop` 或 `Ctrl+C` 停止，安装包进程可用任务管理器结束。
+- `npm stop` 按 PID 文件精确停止本次 `npm run dev` 拉起的 Electron 与 Vite 进程树，不会误杀机器上的其它 Electron / Node 进程。
 - 已有实例在后台运行时受单实例锁限制，再次启动不会改变它的窗口状态：需要先停止当前实例，再带参数启动。
 
 日常作为接口服务使用时保持默认后台启动即可，不必显示界面。
@@ -137,6 +138,7 @@ npm run build      # 生产构建
 npm run dist       # macOS 安装包
 npm run dist:win   # Windows x64 安装包
 npm run dev -- --show-window  # 源码模式启动并显示主界面
+npm stop             # 精确停止本次 dev 拉起的进程树（Electron + Vite）
 ```
 
 ## 技术栈
