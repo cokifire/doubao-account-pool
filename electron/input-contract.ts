@@ -54,7 +54,7 @@ function isPresent(value: unknown): boolean {
 }
 
 /** 回调地址必须是不带凭据的 http(s)，避免把回调打到意外协议或泄露账号口令。 */
-function normalizeCallbackUrl(raw: unknown): { value: string | null } | { error: string } {
+export function normalizeCallbackUrl(raw: unknown): { value: string | null } | { error: string } {
   const text = asString(raw).trim();
   if (!text) return { value: null };
   let parsed: URL;
@@ -73,7 +73,7 @@ function normalizeCallbackUrl(raw: unknown): { value: string | null } | { error:
 }
 
 /** 参考图路径可以是数组，也可以是 JSON 数组字符串或逗号分隔字符串。 */
-function normalizeReferenceImagePaths(raw: unknown): string[] | null {
+export function normalizeReferenceImagePaths(raw: unknown): string[] | null {
   if (raw === undefined || raw === null || raw === "") return [];
 
   let list: unknown = raw;

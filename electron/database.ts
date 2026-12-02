@@ -14,6 +14,9 @@ import type {
   AppSettings,
   AppSettingsUpdateInput,
   DoubaoModel,
+  ImageRequest,
+  ImageRequestCreateInput,
+  ImageRequestUpdateInput,
   OperationLog,
   OperationLogCreateInput
 } from "./types.js";
@@ -28,6 +31,7 @@ import {
   normalizeSettings
 } from "./settings-contract.js";
 import { normalizeVideoAspectRatio, normalizeVideoDuration } from "./video-config.js";
+import { VALID_IMAGE_ASPECT_RATIOS } from "./image-input-contract.js";
 
 /** 本地时间 ISO 字符串（含时区偏移，如 2026-08-26T21:30:00.123+08:00），跟随系统时区。 */
 function toLocalIso(date: Date): string {
@@ -132,6 +136,27 @@ export class AppDatabase {
         FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE SET NULL
       );
 
+      CREATE TABLE IF NOT EXISTS image_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL DEFAULT 'local',
+        model TEXT NOT NULL,
+        account_id INTEGER,
+        status TEXT NOT NULL,
+        message TEXT NOT NULL DEFAULT '',
+        prompt TEXT NOT NULL,
+        reference_image_paths TEXT,
+        callback_url TEXT,
+        aspect_ratio TEXT,
+        output_image_paths TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT,
+        FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_image_requests_created_at ON image_requests(created_at);
+
       CREATE TABLE IF NOT EXISTS operation_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         request_id TEXT,
@@ -150,6 +175,7 @@ export class AppDatabase {
 
     this.ensureAccountColumns();
     this.ensureApiRequestColumns();
+    this.ensureImageRequestColumns();
     this.pruneOperationLogs();
     this.cleanInvalidSuccessfulResults();
     this.ensureDefaultSettings();
@@ -422,6 +448,7 @@ export class AppDatabase {
         AND current_status IN ('idle', 'error')
         AND quota_remaining >= ?
         AND enabled = 1
+        AND app_type IN ('doubao', 'dola')
       ORDER BY
         CASE WHEN last_used_at IS NULL THEN 0 ELSE 1 END ASC,
         last_used_at ASC,
@@ -478,6 +505,201 @@ export class AppDatabase {
           updated_at = ?
       WHERE id = ?
     `).run(status, timestamp, timestamp, id);
+  }
+
+  findAvailableImageAccount(): Account | undefined {
+    const settings = this.getSettings();
+    const requiredQuota = settings.imageCost;
+    const found = this.db.prepare(`
+      SELECT
+        id,
+        app_type AS appType,
+        name,
+        partition,
+        remark,
+        login_status AS loginStatus,
+        current_status AS currentStatus,
+        daily_quota_limit AS dailyQuotaLimit,
+        quota_remaining AS quotaRemaining,
+        quota_used_today AS quotaUsedToday,
+        last_quota_reset_date AS lastQuotaResetDate,
+        last_used_at AS lastUsedAt,
+        created_at AS createdAt,
+        updated_at AS updatedAt,
+        enabled AS enabled
+      FROM accounts
+      WHERE login_status = 'logged_in'
+        AND current_status IN ('idle', 'error')
+        AND quota_remaining >= ?
+        AND enabled = 1
+        AND app_type = 'gemini'
+      ORDER BY
+        CASE WHEN last_used_at IS NULL THEN 0 ELSE 1 END ASC,
+        last_used_at ASC,
+        id ASC
+      LIMIT 1
+    `).get(requiredQuota) as Account | undefined;
+    return found ? normalizeAccount(found) : undefined;
+  }
+
+  reserveAvailableImageAccount(): Account | undefined {
+    return this.db.transaction(() => {
+      const account = this.findAvailableImageAccount();
+      if (!account) return undefined;
+      this.markAccountAllocated(account.id, "busy");
+      return this.getAccount(account.id);
+    })();
+  }
+
+  deductImageQuota(accountId: number): Account {
+    const cost = this.getSettings().imageCost;
+    const timestamp = now();
+    this.db.prepare(`
+      UPDATE accounts
+      SET quota_remaining = MAX(0, quota_remaining - ?),
+          quota_used_today = quota_used_today + ?,
+          last_used_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(cost, cost, timestamp, timestamp, accountId);
+    return this.getAccount(accountId)!;
+  }
+
+  refundImageQuota(accountId: number): Account {
+    const cost = this.getSettings().imageCost;
+    const timestamp = now();
+    this.db.prepare(`
+      UPDATE accounts
+      SET quota_remaining = MIN(daily_quota_limit, quota_remaining + ?),
+          quota_used_today = MAX(0, quota_used_today - ?),
+          updated_at = ?
+      WHERE id = ?
+    `).run(cost, cost, timestamp, accountId);
+    return this.getAccount(accountId)!;
+  }
+
+  listImageRequests(limit = 100): ImageRequest[] {
+    return this.db.prepare(`
+      SELECT
+        image_requests.id,
+        image_requests.request_id AS requestId,
+        image_requests.source,
+        image_requests.model,
+        image_requests.account_id AS accountId,
+        accounts.name AS accountName,
+        accounts.partition AS accountPartition,
+        image_requests.status,
+        image_requests.message,
+        image_requests.prompt,
+        image_requests.reference_image_paths AS referenceImagePaths,
+        image_requests.callback_url AS callbackUrl,
+        image_requests.aspect_ratio AS aspectRatio,
+        image_requests.output_image_paths AS outputImagePaths,
+        image_requests.created_at AS createdAt,
+        image_requests.updated_at AS updatedAt,
+        image_requests.finished_at AS finishedAt
+      FROM image_requests
+      LEFT JOIN accounts ON accounts.id = image_requests.account_id
+      ORDER BY image_requests.id DESC
+      LIMIT ?
+    `).all(Math.max(1, Math.min(2000, limit))).map(normalizeImageRequest);
+  }
+
+  getImageRequest(requestId: string): ImageRequest | undefined {
+    const row = this.db.prepare(`
+      SELECT
+        image_requests.id,
+        image_requests.request_id AS requestId,
+        image_requests.source,
+        image_requests.model,
+        image_requests.account_id AS accountId,
+        accounts.name AS accountName,
+        accounts.partition AS accountPartition,
+        image_requests.status,
+        image_requests.message,
+        image_requests.prompt,
+        image_requests.reference_image_paths AS referenceImagePaths,
+        image_requests.callback_url AS callbackUrl,
+        image_requests.aspect_ratio AS aspectRatio,
+        image_requests.output_image_paths AS outputImagePaths,
+        image_requests.created_at AS createdAt,
+        image_requests.updated_at AS updatedAt,
+        image_requests.finished_at AS finishedAt
+      FROM image_requests
+      LEFT JOIN accounts ON accounts.id = image_requests.account_id
+      WHERE image_requests.request_id = ?
+    `).get(requestId);
+    return row ? normalizeImageRequest(row) : undefined;
+  }
+
+  createImageRequest(input: ImageRequestCreateInput): ImageRequest {
+    const timestamp = now();
+    this.db.prepare(`
+      INSERT INTO image_requests (
+        request_id,
+        source,
+        model,
+        account_id,
+        status,
+        message,
+        prompt,
+        reference_image_paths,
+        callback_url,
+        aspect_ratio,
+        output_image_paths,
+        created_at,
+        updated_at,
+        finished_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.requestId,
+      input.source || "local-api",
+      input.model,
+      input.accountId ?? null,
+      input.status,
+      input.message || "",
+      input.prompt,
+      input.referenceImagePaths && input.referenceImagePaths.length ? JSON.stringify(input.referenceImagePaths) : null,
+      input.callbackUrl || null,
+      input.aspectRatio || null,
+      "[]",
+      timestamp,
+      timestamp,
+      input.status === "failed" || input.status === "success" || input.status === "stopped" ? timestamp : null
+    );
+    return this.getImageRequest(input.requestId)!;
+  }
+
+  updateImageRequest(input: ImageRequestUpdateInput): ImageRequest {
+    const existing = this.getImageRequest(input.requestId);
+    if (!existing) throw new Error("Image request not found");
+
+    const status = input.status ?? existing.status;
+    const finishedAt = status === "success" || status === "failed" || status === "stopped" ? now() : null;
+    const outputImagePaths = input.outputImagePaths ?? existing.outputImagePaths;
+    this.db.prepare(`
+      UPDATE image_requests
+      SET
+        status = ?,
+        message = ?,
+        output_image_paths = ?,
+        updated_at = ?,
+        finished_at = COALESCE(?, finished_at)
+      WHERE request_id = ?
+    `).run(
+      status,
+      input.message ?? existing.message,
+      JSON.stringify(outputImagePaths),
+      now(),
+      finishedAt,
+      input.requestId
+    );
+    return this.getImageRequest(input.requestId)!;
+  }
+
+  clearImageRequests() {
+    this.db.prepare("DELETE FROM image_requests").run();
   }
 
   getSettings(): AppSettings {
@@ -897,6 +1119,10 @@ export class AppDatabase {
     this.addColumnIfMissing("api_requests", "aspect_ratio", "TEXT");
   }
 
+  private ensureImageRequestColumns() {
+    this.addColumnIfMissing("image_requests", "aspect_ratio", "TEXT");
+  }
+
   private cleanInvalidSuccessfulResults() {
     this.db.prepare(`
       UPDATE api_requests
@@ -987,6 +1213,38 @@ function normalizeVideoParameters(rawDuration: unknown, rawAspectRatio: unknown)
   const aspectRatio = normalizeVideoAspectRatio(rawAspectRatio);
   if (Boolean(duration) === Boolean(aspectRatio)) return { duration, aspectRatio };
   return { duration: null, aspectRatio: null };
+}
+
+function parseJsonStringArray(value: unknown): string[] {
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed.filter((p): p is string => typeof p === "string");
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(value)) return value.filter((p): p is string => typeof p === "string");
+  return [];
+}
+
+function normalizeImageRequest(row: unknown): ImageRequest {
+  const request = row as ImageRequest & { accountId: number | null };
+  const rawRefs = (row as Record<string, unknown>).referenceImagePaths;
+  const rawOuts = (row as Record<string, unknown>).outputImagePaths;
+  const rawAspectRatio = (row as Record<string, unknown>).aspectRatio;
+  return {
+    ...request,
+    accountId: request.accountId === null || request.accountId === undefined ? null : Number(request.accountId),
+    accountName: request.accountName || null,
+    accountPartition: request.accountPartition || null,
+    referenceImagePaths: parseJsonStringArray(rawRefs),
+    outputImagePaths: parseJsonStringArray(rawOuts),
+    callbackUrl: request.callbackUrl || null,
+    aspectRatio: (VALID_IMAGE_ASPECT_RATIOS as readonly string[]).includes(String(rawAspectRatio ?? ""))
+      ? (rawAspectRatio as ImageRequest["aspectRatio"])
+      : null
+  };
 }
 
 function normalizeOperationLog(row: unknown): OperationLog {

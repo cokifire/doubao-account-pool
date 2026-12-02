@@ -1,4 +1,18 @@
-import type { ApiRequest } from "./types.js";
+import type { ApiRequest, ImageRequest } from "./types.js";
+
+export function toPublicImageRequest(request: ImageRequest) {
+  return {
+    requestId: request.requestId,
+    status: request.status,
+    message: request.message,
+    model: request.model,
+    aspectRatio: request.aspectRatio,
+    outputImagePaths: request.outputImagePaths,
+    createdAt: request.createdAt,
+    updatedAt: request.updatedAt,
+    finishedAt: request.finishedAt
+  };
+}
 
 export function toPublicApiRequest(request: ApiRequest) {
   return {

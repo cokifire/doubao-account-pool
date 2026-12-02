@@ -8,10 +8,19 @@ import { app, BrowserWindow, ipcMain, session, shell } from "electron";
 import log from "electron-log/main.js";
 import { AppDatabase } from "./database.js";
 import { DoubaoExecutor } from "./executor.js";
-import { toPublicApiRequest } from "./public-api.js";
+import { GeminiImageExecutor } from "./gemini-image-executor.js";
+import { toPublicApiRequest, toPublicImageRequest } from "./public-api.js";
 import { normalizeGenerateInput } from "./input-contract.js";
+import { normalizeImageGenerateInput } from "./image-input-contract.js";
 import { buildFingerprintPreloadScript } from "./fingerprint.js";
-import { LOGIN_SESSION_COOKIE_RE, appTypeLabel, authUrlForAppType, chatUrlForAppType } from "./app-site.js";
+import {
+  appTypeLabel,
+  authUrlForAppType,
+  chatUrlForAppType,
+  hasLoginSessionCookies,
+  loginCookieReForAppType
+} from "./app-site.js";
+import { GEMINI_PROXY_BYPASS, validateGeminiProxyUrl } from "./gemini-proxy.js";
 import type {
   Account,
   AccountCreateInput,
@@ -22,7 +31,9 @@ import type {
   AppSettingsUpdateInput,
   CookieImportResult,
   DoubaoModel,
-  GenerateRequestBody
+  GenerateImageRequestBody,
+  GenerateRequestBody,
+  ImageRequest
 } from "./types.js";
 import { resolveCleanVideoUrl } from "./watermark.js";
 
@@ -35,19 +46,46 @@ const __dirname = path.dirname(__filename);
 let mainWindow: BrowserWindow | null = null;
 let db: AppDatabase;
 let executor: DoubaoExecutor;
+let imageExecutor: GeminiImageExecutor;
 let apiServer: LocalApiServer;
 
-// 为每个账号的 partition session 应用固定的设备指纹（UA + 基础硬件参数）。
-// 每个 persist: partition 拥有独立 session，因此指纹按账号隔离、互不相同。
-// timezone / locale / language 保持 Chromium 默认，不做改动。
+// 为每个账号的 partition session 应用固定的设备指纹（UA + 基础硬件参数），
+// 并为 Gemini 账号应用全局专用代理。每个 persist: partition 拥有独立 session，
+// 因此指纹按账号隔离、互不相同。timezone / locale / language 保持 Chromium 默认。
 const fingerprintPreloadDir = path.join(app.getPath("userData"), "fingerprint-preloads");
-async function applyAccountFingerprint(account: Account): Promise<void> {
+
+/** Gemini 账号必须先有可用代理，否则拒绝直连。 */
+function applyGeminiProxyForAccount(ses: Electron.Session, settings: AppSettings): void {
+  const validation = validateGeminiProxyUrl(settings.geminiProxyUrl);
+  if (!validation.ok) throw new Error(validation.error);
+  ses.setProxy({ proxyRules: validation.rules, proxyBypassRules: GEMINI_PROXY_BYPASS });
+}
+
+async function applyAccountSession(account: Account): Promise<void> {
+  const settings = db.getSettings();
   const ses = session.fromPartition(account.partition);
+  if (account.appType === "gemini") {
+    applyGeminiProxyForAccount(ses, settings);
+  }
   ses.setUserAgent(account.userAgent);
   const preloadPath = path.join(fingerprintPreloadDir, `${account.id}.cjs`);
   await fs.mkdir(fingerprintPreloadDir, { recursive: true });
-  await fs.writeFile(preloadPath, buildFingerprintPreloadScript(account, { aggressive: db.getSettings().aggressiveFingerprint }), "utf-8");
+  await fs.writeFile(preloadPath, buildFingerprintPreloadScript(account, { aggressive: settings.aggressiveFingerprint }), "utf-8");
   ses.setPreloads([preloadPath]);
+}
+
+/** 将当前全局 Gemini 代理应用到所有已存在的 Gemini 账号 Session。 */
+function applyProxyToGeminiSessions(): void {
+  const settings = db.getSettings();
+  for (const account of db.listAccounts()) {
+    if (account.appType !== "gemini") continue;
+    const ses = session.fromPartition(account.partition);
+    const validation = validateGeminiProxyUrl(settings.geminiProxyUrl);
+    if (validation.ok) {
+      ses.setProxy({ proxyRules: validation.rules, proxyBypassRules: GEMINI_PROXY_BYPASS });
+    }
+    // 未配置或非法时保持现状，不静默改成直连；新的 Gemini 窗口/任务会 fail-fast。
+  }
 }
 
 // 在某些环境下（例如 npm-run-all + cross-env 的并行组合）
@@ -97,7 +135,8 @@ class LocalApiServer {
 
   constructor(
     private readonly database: AppDatabase,
-    private readonly requestExecutor: DoubaoExecutor
+    private readonly requestExecutor: DoubaoExecutor,
+    private readonly imageRequestExecutor: GeminiImageExecutor
   ) {}
 
   async applySettings(settings: AppSettings) {
@@ -273,6 +312,90 @@ class LocalApiServer {
         return;
       }
 
+      if (request.method === "POST" && requestUrl.pathname === "/api/generate-image") {
+        const requestId = `gemini-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+        const body = (await readGenerateRequest(request, requestId)) as unknown as GenerateImageRequestBody;
+        const input = normalizeImageGenerateInput(body, { maxReferenceImages: MAX_REFERENCE_IMAGES });
+        if (!input.ok) {
+          sendJson(response, 400, { error: input.error });
+          return;
+        }
+
+        const referenceImagePath = await prepareReferenceImage(body, requestId);
+        const referenceImagePaths = input.value.referenceImagePaths.length
+          ? input.value.referenceImagePaths
+          : (referenceImagePath ? [referenceImagePath] : []);
+
+        const account = settings.executorEnabled
+          ? this.database.reserveAvailableImageAccount()
+          : this.database.findAvailableImageAccount();
+        if (!account) {
+          const failed = this.database.createImageRequest({
+            requestId,
+            source: input.value.source,
+            model: input.value.model,
+            status: "failed",
+            message: "没有可用的 Gemini 账号，或剩余额度不足",
+            prompt: input.value.prompt,
+            referenceImagePaths,
+            callbackUrl: input.value.callbackUrl,
+            aspectRatio: input.value.aspectRatio
+          });
+          this.database.appendOperationLog({
+            requestId,
+            action: "分配 Gemini 账号",
+            status: "failed",
+            message: failed.message
+          });
+          notifyDataChanged();
+          void postImageCallback(failed);
+          sendJson(response, 409, toPublicImageRequest(failed));
+          return;
+        }
+
+        this.database.deductImageQuota(account.id);
+        const created = this.database.createImageRequest({
+          requestId,
+          source: input.value.source,
+          model: input.value.model,
+          accountId: account.id,
+          status: "accepted",
+          message: settings.executorEnabled
+            ? `已接收，已预扣 ${settings.imageCost} 额度，已进入图片执行队列`
+            : `已接收，已预扣 ${settings.imageCost} 额度，自动执行已关闭`,
+          prompt: input.value.prompt,
+          referenceImagePaths,
+          callbackUrl: input.value.callbackUrl,
+          aspectRatio: input.value.aspectRatio
+        });
+        if (settings.executorEnabled) {
+          this.imageRequestExecutor.enqueue(requestId);
+        }
+        this.database.appendOperationLog({
+          requestId,
+          accountId: account.id,
+          action: "接收图片接口请求",
+          status: "success",
+          message: created.message
+        });
+        notifyDataChanged();
+        void postImageCallback(created);
+        sendJson(response, 202, toPublicImageRequest(created));
+        return;
+      }
+
+      const imageRequestMatch = requestUrl.pathname.match(/^\/api\/image-requests\/([^/]+)$/);
+      if (request.method === "GET" && imageRequestMatch) {
+        const requestId = decodeURIComponent(imageRequestMatch[1]);
+        const imageRequest = this.database.getImageRequest(requestId);
+        if (!imageRequest) {
+          sendJson(response, 404, { error: "image request not found" });
+          return;
+        }
+        sendJson(response, 200, toPublicImageRequest(imageRequest));
+        return;
+      }
+
       const recoveryMatch = requestUrl.pathname.match(/^\/api\/requests\/([^/]+)\/retry-result$/);
       if (request.method === "POST" && recoveryMatch) {
         const requestId = decodeURIComponent(recoveryMatch[1]);
@@ -378,12 +501,12 @@ function createMainWindow(show = showWindowAtStartup) {
   }
 }
 
-function createAccountWindow(accountId: number) {
+async function createAccountWindow(accountId: number) {
   const account = db.getAccount(accountId);
   if (!account) throw new Error("Account not found");
 
-  // 应用该账号固定的设备指纹（UA + 基础硬件参数），与 partition 一一对应。
-  void applyAccountFingerprint(account);
+  // 应用该账号固定的设备指纹与（Gemini 的）代理，与 partition 一一对应。
+  await applyAccountSession(account);
 
   const siteLabel = appTypeLabel(account.appType);
   const titleName = account.remark || account.name;
@@ -409,9 +532,9 @@ async function detectLoginStatus(accountId: number) {
   const accountSession = session.fromPartition(account.partition);
   const cookies = await accountSession.cookies.get({ url: authUrlForAppType(account.appType) });
 
-  // 真正登录后才会写入的会话标识 cookie（未登录状态不含这些）
-  // 两个站点共用字节跳动的 passport 体系，cookie 名称一致。
-  const hasSessionCookie = cookies.some((c) => LOGIN_SESSION_COOKIE_RE.test(c.name));
+  // 真正登录后才会写入的会话标识 cookie（未登录状态不含这些）。
+  // 豆包/Dola 共用字节跳动的 passport 体系；Gemini 走 Google 账号体系。
+  const hasSessionCookie = hasLoginSessionCookies(account.appType, cookies.map((c) => c.name));
 
   const activeRequest = db.listApiRequests(1000).some((request) =>
     request.accountId === accountId && (request.status === "accepted" || request.status === "running")
@@ -570,9 +693,15 @@ async function importAccountCookies(accountId: number, raw: string): Promise<Coo
     }
 
     // expirationDate：Chrome 扩展导出的是秒，少数工具给毫秒，这里统一成秒。
+    // 会话 Cookie（没有 expirationDate，或 export 工具标了 session:true）在 Electron 里
+    // 不会跨重启持久化，导致「导入后当前可用、一重启登录就失效」。这里给这类 Cookie
+    // 补一个远期过期时间（1 年），让登录状态能跨重启保留；Google 侧的短期 Cookie
+    // 之后会由页面自行刷新，不受影响。
     const rawExpiry = typeof entry.expirationDate === "number" ? entry.expirationDate : null;
     if (rawExpiry !== null && entry.session !== true) {
       details.expirationDate = rawExpiry > 1e12 ? Math.round(rawExpiry / 1000) : Math.round(rawExpiry);
+    } else {
+      details.expirationDate = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
     }
 
     try {
@@ -593,7 +722,7 @@ async function importAccountCookies(accountId: number, raw: string): Promise<Coo
   // 回读分区，确认登录凭证 Cookie 是否真的落地（诊断"导入成功但仍未登录"）。
   const written = await accountSession.cookies.get({ url: authUrlForAppType(account.appType) });
   const sessionCookieNames = written
-    .filter((cookie) => LOGIN_SESSION_COOKIE_RE.test(cookie.name))
+    .filter((cookie) => loginCookieReForAppType(account.appType).test(cookie.name))
     .map((cookie) => cookie.name);
 
   const updated = await detectLoginStatus(accountId);
@@ -630,16 +759,16 @@ function registerIpc() {
     recordOperation(null, id, "删除账号", "success", `已删除 ${account?.partition || id}`);
     return true;
   });
-  ipcMain.handle("accounts:open", (_event, id: number) => {
+  ipcMain.handle("accounts:open", async (_event, id: number) => {
     const account = db.getAccount(id);
-    createAccountWindow(id);
+    await createAccountWindow(id);
     const siteLabel = account ? appTypeLabel(account.appType) : "账号";
     recordOperation(null, id, `打开${siteLabel}窗口`, "success", `已打开独立${siteLabel}窗口`);
   });
   ipcMain.handle("accounts:relogin", async (_event, id: number) => {
     await clearAccountSession(id);
     const account = db.getAccount(id);
-    createAccountWindow(id);
+    await createAccountWindow(id);
     const siteLabel = account ? appTypeLabel(account.appType) : "账号";
     recordOperation(null, id, "重新登录账号", "success", `已清空登录状态并打开${siteLabel}登录窗口`);
     return true;
@@ -692,6 +821,7 @@ function registerIpc() {
   ipcMain.handle("settings:get", () => db.getSettings());
   ipcMain.handle("settings:update", async (_event, input: AppSettingsUpdateInput) => {
     const settings = db.updateSettings(input);
+    applyProxyToGeminiSessions();
     await apiServer.applySettings(settings);
     recordOperation(null, null, "保存配置", "success", "配置已保存并应用");
     return settings;
@@ -714,6 +844,11 @@ function registerIpc() {
   ipcMain.handle("api-requests:list", (_event, limit?: number) => db.listApiRequests(limit || 100));
   ipcMain.handle("api-requests:clear", () => {
     db.clearApiRequests();
+    return true;
+  });
+  ipcMain.handle("image-requests:list", (_event, limit?: number) => db.listImageRequests(limit || 100));
+  ipcMain.handle("image-requests:clear", () => {
+    db.clearImageRequests();
     return true;
   });
   ipcMain.handle("operation-logs:list", (_event, limit?: number) => db.listOperationLogs(limit || 500));
@@ -851,7 +986,10 @@ function localDateStr(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-async function prepareReferenceImage(body: GenerateRequestBody, requestId: string) {
+async function prepareReferenceImage(
+  body: Pick<GenerateRequestBody, "referenceImagePath" | "referenceImageUrl">,
+  requestId: string
+) {
   if (body.referenceImagePath?.trim()) return body.referenceImagePath.trim();
   const imageUrl = body.referenceImageUrl?.trim();
   if (!imageUrl) return null;
@@ -965,6 +1103,15 @@ async function postCallback(payload: ApiRequest) {
   }).catch(() => undefined);
 }
 
+async function postImageCallback(payload: ImageRequest) {
+  if (!payload.callbackUrl) return;
+  await fetch(payload.callbackUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(toPublicImageRequest(payload))
+  }).catch(() => undefined);
+}
+
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) {
@@ -982,8 +1129,10 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     log.initialize();
     db = new AppDatabase();
+    applyProxyToGeminiSessions();
     executor = new DoubaoExecutor(db, notifyDataChanged);
-    apiServer = new LocalApiServer(db, executor);
+    imageExecutor = new GeminiImageExecutor(db, notifyDataChanged);
+    apiServer = new LocalApiServer(db, executor, imageExecutor);
     registerIpc();
     await apiServer.applySettings(db.getSettings());
     log.info(
@@ -996,6 +1145,7 @@ if (!hasSingleInstanceLock) {
     // 启动卡死任务巡视：自动结束超过 30 分钟无返回数据的 running 任务，
     // 并清理重启前遗留的卡死任务（如豆包端早已结束但界面仍显示执行中的情况）。
     executor.startStuckTaskWatcher();
+    imageExecutor.startStuckTaskWatcher();
 
     // 自动每日额度重置：启动时立即检查一次，之后每分钟轮询。
     const runDailyQuotaReset = () => {
@@ -1024,6 +1174,8 @@ if (!hasSingleInstanceLock) {
 }
 
 app.on("before-quit", async () => {
+  executor?.stopStuckTaskWatcher();
+  imageExecutor?.stopStuckTaskWatcher();
   await apiServer?.stop();
 });
 

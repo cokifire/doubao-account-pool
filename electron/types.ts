@@ -1,8 +1,12 @@
 export type LoginStatus = "unknown" | "logged_in" | "logged_out";
 export type AccountRuntimeStatus = "idle" | "busy" | "error" | "login_required";
-/** 账号所属站点：豆包（国内版）或 Dola（海外版）。 */
-export type AccountAppType = "doubao" | "dola";
+/** 账号所属站点：豆包（国内版）、Dola（海外版）或 Gemini（图片生成）。 */
+export type AccountAppType = "doubao" | "dola" | "gemini";
 export type DoubaoModel = "seedance_2_0_mini" | "seedance_2_0_fast";
+/** Gemini 图片生成模型：对外暴露稳定标识，页面侧使用当前默认图片模型。 */
+export type ImageModel = "gemini_image";
+/** Gemini 图片生成支持的画面比例。 */
+export type ImageAspectRatio = "1:1" | "9:16" | "3:4" | "4:3" | "16:9";
 export type VideoDuration =
   | "4s" | "5s" | "6s" | "7s" | "8s" | "9s" | "10s" | "11s" | "12s" | "13s" | "14s" | "15s";
 export type VideoAspectRatio = "1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "21:9";
@@ -74,6 +78,13 @@ export interface AppSettings {
   aggressiveFingerprint: boolean;
   doubaoChatUrl: string;
   dolaChatUrl: string;
+  geminiChatUrl: string;
+  /** Gemini 账号访问使用的全局代理；仅作用于 Gemini 分区。 */
+  geminiProxyUrl: string;
+  /** Gemini 图片任务单次额度消耗。 */
+  imageCost: number;
+  /** 图片生成输出目录；为空时落到 userData/generated-images。 */
+  imageOutputDir: string;
   defaultModel: DoubaoModel;
   dailyQuotaLimit: number;
   miniCost: number;
@@ -142,6 +153,60 @@ export interface ApiRequestUpdateInput {
   rawVideoUrl?: string | null;
   cleanVideoUrl?: string | null;
   outputVideoPath?: string | null;
+}
+
+export interface ImageRequest {
+  id: number;
+  requestId: string;
+  source: string;
+  model: ImageModel;
+  accountId: number | null;
+  accountName: string | null;
+  accountPartition: string | null;
+  status: ApiRequestStatus;
+  message: string;
+  prompt: string;
+  referenceImagePaths: string[];
+  callbackUrl: string | null;
+  /** 请求的图片比例；null 表示未指定，沿用 Gemini 默认。 */
+  aspectRatio: ImageAspectRatio | null;
+  /** 已保存到本地的图片绝对路径。 */
+  outputImagePaths: string[];
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export interface ImageRequestCreateInput {
+  requestId: string;
+  source?: string;
+  model: ImageModel;
+  accountId?: number | null;
+  status: ApiRequestStatus;
+  message?: string;
+  prompt: string;
+  referenceImagePaths?: string[];
+  callbackUrl?: string | null;
+  aspectRatio?: ImageAspectRatio | null;
+}
+
+export interface ImageRequestUpdateInput {
+  requestId: string;
+  status?: ApiRequestStatus;
+  message?: string;
+  outputImagePaths?: string[];
+}
+
+export interface GenerateImageRequestBody {
+  model?: ImageModel;
+  prompt: string;
+  referenceImagePath?: string | null;
+  referenceImagePaths?: string[];
+  referenceImageUrl?: string | null;
+  callbackUrl?: string | null;
+  source?: string;
+  /** 图片比例，如 "16:9"；不传则沿用 Gemini 默认。 */
+  aspectRatio?: unknown;
 }
 
 export interface OperationLog {

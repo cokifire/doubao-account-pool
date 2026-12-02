@@ -10,15 +10,17 @@ import type {
   AppSettings,
   CookieImportResult,
   DoubaoModel,
+  ImageRequest,
   LoginStatus,
   OperationLog,
   OperationLogStatus
 } from "../electron/types";
 
-type TabKey = "accounts" | "settings" | "logs" | "actions";
+type TabKey = "accounts" | "settings" | "logs" | "images" | "actions";
 
 const accounts = ref<Account[]>([]);
 const apiRequests = ref<ApiRequest[]>([]);
+const imageRequests = ref<ImageRequest[]>([]);
 const operationLogs = ref<OperationLog[]>([]);
 const apiStatus = ref<ApiServerStatus>({
   version: "0.1.30",
@@ -41,6 +43,8 @@ const addAccountMenuOpen = ref(false);
 const apiAddressCopied = ref(false);
 const logSearch = ref("");
 const logStatusFilter = ref<"all" | ApiRequestStatus>("all");
+const imageSearch = ref("");
+const imageStatusFilter = ref<"all" | ApiRequestStatus>("all");
 const operationSearch = ref("");
 const operationStatusFilter = ref<"all" | OperationLogStatus>("all");
 const copiedField = ref<"prompt" | "result" | null>(null);
@@ -68,6 +72,10 @@ const settingsForm = reactive<AppSettings>({
   aggressiveFingerprint: true,
   doubaoChatUrl: "https://www.doubao.com/chat",
   dolaChatUrl: "https://dola.com/chat",
+  geminiChatUrl: "https://gemini.google.com/app",
+  geminiProxyUrl: "",
+  imageCost: 1,
+  imageOutputDir: "",
   defaultModel: "seedance_2_0_mini",
   dailyQuotaLimit: 10,
   miniCost: 2,
@@ -108,10 +116,15 @@ const modelLabels: Record<DoubaoModel, string> = {
   seedance_2_0_fast: "Seedance 2.0 Fast"
 };
 
-/** 站点展示名：豆包 = 国内版，Dola = 海外版（原 Cici）。 */
+const imageModelLabels: Record<string, string> = {
+  gemini_image: "Gemini 图片"
+};
+
+/** 站点展示名：豆包 = 国内版，Dola = 海外版（原 Cici），Gemini = 图片生成。 */
 const appTypeLabels: Record<AccountAppType, string> = {
   doubao: "豆包",
-  dola: "Dola"
+  dola: "Dola",
+  gemini: "Gemini"
 };
 
 const modalRemainingQuota = computed(() =>
@@ -134,6 +147,25 @@ const filteredApiRequests = computed(() => {
       item.accountName,
       item.outputVideoPath,
       item.cleanVideoUrl
+    ].some((value) => value?.toLocaleLowerCase("zh-CN").includes(keyword));
+  });
+});
+
+const filteredImageRequests = computed(() => {
+  const keyword = imageSearch.value.trim().toLocaleLowerCase("zh-CN");
+
+  return imageRequests.value.filter((item) => {
+    if (imageStatusFilter.value !== "all" && item.status !== imageStatusFilter.value) return false;
+    if (!keyword) return true;
+
+    return [
+      item.requestId,
+      item.source,
+      item.prompt,
+      item.message,
+      item.accountPartition,
+      item.accountName,
+      item.outputImagePaths.join("\n")
     ].some((value) => value?.toLocaleLowerCase("zh-CN").includes(keyword));
   });
 });
@@ -233,15 +265,17 @@ async function refresh() {
   if (refreshInFlight) return;
   refreshInFlight = true;
   try {
-  const [accountRows, settings, status, requests, actions] = await Promise.all([
+  const [accountRows, settings, status, requests, imageRows, actions] = await Promise.all([
     window.doubaoManager.accounts.list(),
     window.doubaoManager.settings.get(),
     window.doubaoManager.apiServer.status(),
     window.doubaoManager.apiRequests.list(100),
+    window.doubaoManager.imageRequests.list(100),
     window.doubaoManager.operationLogs.list(500)
   ]);
   accounts.value = accountRows;
   apiRequests.value = requests;
+  imageRequests.value = imageRows;
   operationLogs.value = actions;
   apiStatus.value = status;
   // 在配置管理标签页时不要覆盖表单，避免未保存的输入（如去水印 Token）被自动刷新清空
@@ -388,6 +422,7 @@ async function saveSettings() {
     dailyQuotaLimit: Number(settingsForm.dailyQuotaLimit),
     miniCost: Number(settingsForm.miniCost),
     fastCost: Number(settingsForm.fastCost),
+    imageCost: Number(settingsForm.imageCost),
     generationTimeoutSeconds: Number(settingsForm.generationTimeoutSeconds),
     maxConcurrentAccounts: Number(settingsForm.maxConcurrentAccounts),
     retryCount: Number(settingsForm.retryCount)
@@ -407,6 +442,12 @@ async function restartApiServer() {
 async function clearLogs() {
   if (!window.confirm("清空接口日志？")) return;
   await window.doubaoManager.apiRequests.clear();
+  await refresh();
+}
+
+async function clearImageLogs() {
+  if (!window.confirm("清空图片日志？")) return;
+  await window.doubaoManager.imageRequests.clear();
   await refresh();
 }
 
@@ -476,8 +517,8 @@ function sourceLabel(value: string) {
   return value || "未知来源";
 }
 
-function requestAccountLabel(item: ApiRequest) {
-  const suffix = item.accountPartition?.match(/(?:doubao|dola)_account_(\d+)$/)?.[1];
+function requestAccountLabel(item: Pick<ApiRequest, "accountName" | "accountPartition"> | Pick<ImageRequest, "accountName" | "accountPartition">) {
+  const suffix = item.accountPartition?.match(/(?:doubao|dola|gemini)_account_(\d+)$/)?.[1];
   if (suffix) return `账号 ${suffix}`;
   return item.accountName || item.accountPartition || "等待分配";
 }
@@ -511,16 +552,17 @@ function appTypeLabel(account: Account) {
 }
 
 function accountCode(account: Account) {
-  const suffix = account.partition.match(/(?:doubao|dola)_account_(\d+)$/)?.[1] || String(account.id).padStart(3, "0");
+  const suffix = account.partition.match(/(?:doubao|dola|gemini)_account_(\d+)$/)?.[1] || String(account.id).padStart(3, "0");
   return `账号 ${suffix}`;
 }
 
-function minimumQuotaCost() {
+function minimumQuotaCost(account?: Account) {
+  if (account?.appType === "gemini") return Number(settingsForm.imageCost) || 1;
   return Math.min(Number(settingsForm.miniCost) || 2, Number(settingsForm.fastCost) || 3);
 }
 
 function isQuotaExhausted(account: Account) {
-  return account.quotaRemaining < minimumQuotaCost();
+  return account.quotaRemaining < minimumQuotaCost(account);
 }
 
 function isLoginRequired(account: Account) {
@@ -554,6 +596,11 @@ function quotaUsedPercent(account: Account) {
 function remainingGenerations(account: Account, model: DoubaoModel) {
   const cost = model === "seedance_2_0_mini" ? Number(settingsForm.miniCost) : Number(settingsForm.fastCost);
   return Math.floor(account.quotaRemaining / Math.max(1, cost || 1));
+}
+
+function remainingImageGenerations(account: Account) {
+  const cost = Number(settingsForm.imageCost) || 1;
+  return Math.floor(account.quotaRemaining / Math.max(1, cost));
 }
 
 function toggleAccountMenu(accountId: number) {
@@ -651,6 +698,7 @@ onBeforeUnmount(() => {
       <button :class="{ active: activeTab === 'accounts' }" @click="activeTab = 'accounts'">账号池</button>
       <button :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">配置管理</button>
       <button :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">接口日志</button>
+      <button :class="{ active: activeTab === 'images' }" @click="activeTab = 'images'">图片日志</button>
       <button :class="{ active: activeTab === 'actions' }" @click="activeTab = 'actions'">行动日志</button>
     </nav>
 
@@ -741,6 +789,7 @@ onBeforeUnmount(() => {
             <div v-if="addAccountMenuOpen" class="action-menu-popover" @click.stop>
               <button type="button" @click="addAccountAndOpen('doubao')">豆包</button>
               <button type="button" @click="addAccountAndOpen('dola')">Dola（海外版）</button>
+              <button type="button" @click="addAccountAndOpen('gemini')">Gemini（图片生成）</button>
             </div>
           </div>
         </div>
@@ -790,7 +839,10 @@ onBeforeUnmount(() => {
                 <div class="quota-progress" :class="{ exhausted: isQuotaExhausted(account) }" role="progressbar" :aria-valuenow="quotaUsedPercent(account)" aria-valuemin="0" aria-valuemax="100">
                   <span :style="{ width: `${quotaUsedPercent(account)}%` }"></span>
                 </div>
-                <div class="quota-models">
+                <div v-if="account.appType === 'gemini'" class="quota-models">
+                  <span>图片可生成 {{ remainingImageGenerations(account) }} 次</span>
+                </div>
+                <div v-else class="quota-models">
                   <span>Mini 可生成 {{ remainingGenerations(account, 'seedance_2_0_mini') }} 次</span>
                   <span>Fast 可生成 {{ remainingGenerations(account, 'seedance_2_0_fast') }} 次</span>
                 </div>
@@ -911,6 +963,22 @@ onBeforeUnmount(() => {
           <label>
             <span>Dola 入口地址</span>
             <input v-model="settingsForm.dolaChatUrl" />
+          </label>
+          <label>
+            <span>Gemini 入口地址</span>
+            <input v-model="settingsForm.geminiChatUrl" />
+          </label>
+          <label>
+            <span>Gemini 代理地址（http/https/socks5）</span>
+            <input v-model="settingsForm.geminiProxyUrl" placeholder="http://127.0.0.1:7890" />
+          </label>
+          <label>
+            <span>图片单次消耗额度</span>
+            <input v-model.number="settingsForm.imageCost" type="number" min="1" />
+          </label>
+          <label>
+            <span>图片输出目录</span>
+            <input v-model="settingsForm.imageOutputDir" placeholder="留空则保存到数据目录 generated-images" />
           </label>
           <label>
             <span>生成超时秒数</span>
@@ -1042,6 +1110,90 @@ onBeforeUnmount(() => {
         </table>
         <div v-if="!apiRequests.length" class="empty compact">还没有接口请求。</div>
         <div v-else-if="!filteredApiRequests.length" class="empty compact">没有符合当前条件的日志。</div>
+      </div>
+    </section>
+
+    <section v-else-if="activeTab === 'images'" class="panel logs-panel">
+      <div class="section-title">
+        <div>
+          <h2>图片日志</h2>
+          <p>最近 100 条 Gemini 图片请求，结果仅返回本地文件路径。</p>
+        </div>
+        <div class="toolbar">
+          <button class="button" @click="refresh">刷新</button>
+          <button class="button danger" @click="clearImageLogs">清空</button>
+        </div>
+      </div>
+
+      <div class="log-filters">
+        <label class="log-search">
+          <span>搜索图片日志</span>
+          <input v-model="imageSearch" type="search" placeholder="请求 ID、提示词、账号或输出路径" />
+        </label>
+        <label class="log-status-filter">
+          <span>状态</span>
+          <select v-model="imageStatusFilter">
+            <option value="all">全部状态</option>
+            <option value="accepted">等待中</option>
+            <option value="running">执行中</option>
+            <option value="success">成功</option>
+            <option value="failed">失败</option>
+            <option value="stopped">已停止</option>
+          </select>
+        </label>
+        <span class="log-count">显示 {{ filteredImageRequests.length }} / {{ imageRequests.length }} 条</span>
+      </div>
+
+      <div class="table-wrap logs-table-wrap">
+        <table class="logs-table">
+          <colgroup>
+            <col class="log-col-request" />
+            <col class="log-col-account" />
+            <col class="log-col-status" />
+            <col class="log-col-message" />
+            <col class="log-col-prompt" />
+            <col class="log-col-result" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>请求</th>
+              <th>模型 / 账号</th>
+              <th>状态</th>
+              <th>执行信息</th>
+              <th>提示词</th>
+              <th>输出图片</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in filteredImageRequests" :key="item.id">
+              <td class="log-request-cell">
+                <code class="request-id">{{ item.requestId }}</code>
+                <span class="cell-meta">{{ sourceLabel(item.source) }} · {{ formatTime(item.createdAt) }}</span>
+              </td>
+              <td>
+                <strong class="model-name">{{ imageModelLabels[item.model] || item.model }}</strong>
+                <span class="cell-meta">{{ requestAccountLabel(item) }}</span>
+                <span v-if="item.aspectRatio" class="cell-meta">比例 {{ item.aspectRatio }}</span>
+              </td>
+              <td>
+                <span class="pill" :class="`request-${item.status}`">{{ requestLabels[item.status] }}</span>
+              </td>
+              <td><p class="message-preview">{{ item.message || "-" }}</p></td>
+              <td><p class="prompt-preview">{{ promptPreview(item.prompt) }}</p></td>
+              <td>
+                <div v-if="item.outputImagePaths.length" class="image-result-list">
+                  <div v-for="imagePath in item.outputImagePaths" :key="imagePath" class="image-result-row">
+                    <code class="image-result-path" :title="imagePath">{{ imagePath }}</code>
+                    <button class="icon-button" type="button" @click="copyRequestValue('result', imagePath)">复制</button>
+                  </div>
+                </div>
+                <span v-else class="result-indicator">暂无图片</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!imageRequests.length" class="empty compact">还没有图片请求。</div>
+        <div v-else-if="!filteredImageRequests.length" class="empty compact">没有符合当前条件的图片日志。</div>
       </div>
     </section>
 
@@ -1266,8 +1418,14 @@ onBeforeUnmount(() => {
             登录凭证 Cookie：{{ cookieImportResult.sessionCookieNames.join("、") }}
           </div>
           <div v-else class="cookie-hint">
-            分区里没有 sessionid 等登录凭证 Cookie。请确认：①在系统浏览器里已登录成功；
-            ②导出的是 dola.com 页面下的 Cookie（不是 Google 的）；③导出后没有先退出登录。
+            <template v-if="cookieImportAccount.appType === 'gemini'">
+              分区里没有 SID 与 __Secure-1PSID/__Secure-3PSID 登录凭证。请确认：①系统浏览器已配置可用代理并登录 Gemini；
+              ②导出的是 gemini.google.com（Google 账号）页面下的 Cookie；③导出后没有先退出登录。
+            </template>
+            <template v-else>
+              分区里没有 sessionid 等登录凭证 Cookie。请确认：①在系统浏览器里已登录成功；
+              ②导出的是对应站点页面下的 Cookie（不是 Google 的）；③导出后没有先退出登录。
+            </template>
           </div>
         </div>
 
@@ -1303,6 +1461,32 @@ onBeforeUnmount(() => {
 
 .account-app-badge.dola {
   color: #2563eb;
+}
+
+.account-app-badge.gemini {
+  color: #7c3aed;
+}
+
+.image-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.image-result-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.image-result-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-muted, #6b7280);
 }
 
 .cookie-steps {

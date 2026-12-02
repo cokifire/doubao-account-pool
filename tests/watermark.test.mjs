@@ -30,6 +30,8 @@ test('rejects chat URLs (login-required, not share links) and garbage', () => {
   assert.equal(isValidDoubaoShareUrl('https://www.doubao.com/chat/38438949252373250'), false)
   assert.equal(isValidDoubaoShareUrl('https://www.dola.com/chat/38438949252373250'), false)
   assert.equal(isValidDoubaoShareUrl('https://www.dola.com/search?q=video'), false)
+  // Gemini 入口不能被误判为可去水印分享页。
+  assert.equal(isValidDoubaoShareUrl('https://gemini.google.com/share/abcd1234'), false)
 })
 
 test('extracts a nested MP4 result', () => {

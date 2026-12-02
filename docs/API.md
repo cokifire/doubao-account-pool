@@ -53,6 +53,65 @@ Content-Type: multipart/form-data
 
 生成请求固定执行最终 MP4 结果验证。去水印失败、平台不支持或没有取得可播放 MP4 时，任务状态为 `failed`。
 
+## 提交图片生成（Gemini）
+
+```http
+POST /api/generate-image
+Authorization: Bearer <api-key>
+Content-Type: multipart/form-data
+```
+
+字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `prompt` | 是 | 图片提示词 |
+| `model` | 否 | 仅 `gemini_image`（默认值） |
+| `referenceImage` | 否 | 上传的参考图片文件，可重复提交多个 |
+| `referenceImagePath` | 否 | 本机参考图片绝对路径，可填写多个（JSON 数组或逗号分隔） |
+| `referenceImageUrl` | 否 | 可下载的参考图片 URL |
+| `callbackUrl` | 否 | 状态变化时接收 JSON 的回调地址 |
+| `source` | 否 | 请求来源名称 |
+| `aspectRatio` | 否 | 图片比例：`1:1` / `9:16` / `3:4` / `4:3` / `16:9`；不传则沿用 Gemini 默认比例 |
+
+参考图限制与视频接口一致：最多 `10` 张，单张不超过 `5MB`。比例不在白名单内时返回 HTTP `400` `unsupported aspectRatio`。
+
+```bash
+curl -X POST http://127.0.0.1:17888/api/generate-image \
+  -H "Authorization: Bearer local-doubao-key" \
+  -F "model=gemini_image" \
+  -F "prompt=一只戴着红色帽子的橘猫，卡通风格" \
+  -F "aspectRatio=16:9" \
+  -F "source=infinite-canvas"
+```
+
+成功时返回 HTTP `202` 与 `requestId`；随后轮询：
+
+```http
+GET /api/image-requests/:requestId
+Authorization: Bearer <api-key>
+```
+
+图片任务状态沿用 `accepted / running / success / failed / stopped`。成功时返回：
+
+```json
+{
+  "requestId": "gemini-xxxxxxxxxxxxxxxx",
+  "status": "success",
+  "message": "图片生成完成，已保存 1 张到本地",
+  "model": "gemini_image",
+  "aspectRatio": "16:9",
+  "outputImagePaths": ["C:\\Users\\...\\generated-images\\gemini-xxx-01.jpg"],
+  "createdAt": "...",
+  "updatedAt": "...",
+  "finishedAt": "..."
+}
+```
+
+图片任务**只返回本地文件路径**（`outputImagePaths`），不回传远程 URL。图片保存到「配置管理 → 图片输出目录」，留空时保存到数据目录下的 `generated-images`。
+
+Gemini 账号与图片任务必须走代理。未在「配置管理 → Gemini 代理地址」中填写有效代理时，账号窗口与图片任务都会直接失败，不会直连。
+
 ## 查询任务状态
 
 ```http

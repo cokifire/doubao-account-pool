@@ -60,3 +60,14 @@ test('normalizes non-string text fields', () => {
   assert.equal(settings.outputDir, DEFAULT_SETTINGS.outputDir)
   assert.equal(settings.doubaoChatUrl, DEFAULT_SETTINGS.doubaoChatUrl)
 })
+
+test('keeps gemini defaults and clamps image cost', () => {
+  const settings = normalizeSettings({})
+  assert.equal(settings.geminiChatUrl, DEFAULT_SETTINGS.geminiChatUrl)
+  assert.equal(settings.geminiProxyUrl, '')
+  assert.equal(settings.imageCost, 1)
+  assert.equal(settings.imageOutputDir, '')
+
+  assert.equal(normalizeSettings({ imageCost: 0 }).imageCost, 1)
+  assert.equal(normalizeSettings({ imageCost: 99999 }).imageCost, 1000)
+})

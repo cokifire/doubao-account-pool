@@ -7,6 +7,7 @@ import type {
   AppSettings,
   AppSettingsUpdateInput,
   CookieImportResult,
+  ImageRequest,
   OperationLog
 } from "../electron/types";
 
@@ -38,6 +39,10 @@ declare global {
       };
       apiRequests: {
         list: (limit?: number) => Promise<ApiRequest[]>;
+        clear: () => Promise<boolean>;
+      };
+      imageRequests: {
+        list: (limit?: number) => Promise<ImageRequest[]>;
         clear: () => Promise<boolean>;
       };
       operationLogs: {

@@ -68,6 +68,17 @@
 
 账号备注只是帮助自己识别账号，不影响登录和调度。账号名称、历史对话标题和提示词都不能代替任务 ID。
 
+## 3.1 添加 Gemini 账号（图片生成）
+
+Gemini 账号只用于图片生成，入口为 `https://gemini.google.com/app`，且所有 Gemini 访问必须经过代理。
+
+1. 打开“配置管理”，在「Gemini 代理地址」填写可用代理（`http://`、`https://` 或 `socks5://`），保存。
+2. 在账号池点击“添加账号 → Gemini（图片生成）”，会建立独立分区 `persist:gemini_account_001`。
+3. Gemini 禁止在 Electron 内嵌窗口里登录 Google 账号，因此用「系统浏览器登录」完成登录，再把 Cookie 导回账号池（见账号菜单）。
+4. 注意：系统浏览器登录使用**系统浏览器自己的代理**，账号池里的 Gemini 访问使用**你在配置管理中填写的代理**，两套代理是分开的，需分别确保可用。
+5. 导入 Cookie 后点“检测”，确认显示“已登录”。Gemini 登录判定需要 `SID` 与 `__Secure-1PSID`/`__Secure-3PSID` 之一，仅导出 `NID` 等普通 Cookie 不算已登录。
+6. 图片任务通过 `POST /api/generate-image` 提交，轮询 `GET /api/image-requests/:requestId`，结果只返回本地文件路径（`outputImagePaths`）。
+
 ## 4. 额度怎样计算
 
 默认每个账号每天维护一条本地共享额度：
