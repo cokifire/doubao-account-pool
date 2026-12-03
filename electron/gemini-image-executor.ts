@@ -1,12 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { BrowserWindow, app, session } from "electron";
 import type { AppDatabase } from "./database.js";
 import { AccountTaskScheduler } from "./account-scheduler.js";
-import { buildFingerprintPreloadScript } from "./fingerprint.js";
-import { appTypeLabel, chatUrlForAppType } from "./app-site.js";
-import { GEMINI_PROXY_BYPASS, validateGeminiProxyUrl } from "./gemini-proxy.js";
+import { chatUrlForAppType } from "./app-site.js";
+import { putImage } from "./image-store.js";
 import { waitForReadiness } from "./readiness.js";
+import type { PageSession } from "./chrome-cdp.js";
+import type { ChromePool } from "./chrome-pool.js";
 import {
   classifyGeminiFailure,
   pickNewImageUrls,
@@ -15,8 +15,7 @@ import {
 } from "./gemini-page-state.js";
 import {
   GEMINI_COMPOSER_SELECTOR,
-  GEMINI_FILE_INPUT_SELECTOR,
-  GEMINI_SEND_SELECTOR
+  GEMINI_FILE_INPUT_SELECTOR
 } from "./gemini-selectors.js";
 import { toPublicImageRequest } from "./public-api.js";
 import type { Account, ApiRequestStatus, AppSettings, ImageRequest } from "./types.js";
@@ -24,7 +23,6 @@ import type { Account, ApiRequestStatus, AppSettings, ImageRequest } from "./typ
 type DataChangedCallback = () => void;
 
 const COMPOSER_WAIT_MS = 12000;
-const IMAGE_RESULT_TIMEOUT_BASE_MS = 60 * 1000;
 const CALLBACK_TIMEOUT_MS = 5000;
 
 class GeminiPageFailureError extends Error {
@@ -39,13 +37,14 @@ class GeminiPageFailureError extends Error {
 
 export class GeminiImageExecutor {
   private readonly scheduler: AccountTaskScheduler<{ key: string; requestId: string; accountId: number }>;
-  private readonly activeWindows = new Map<string, BrowserWindow>();
+  private readonly activePages = new Map<string, PageSession>();
   private stuckTaskTimer: ReturnType<typeof setInterval> | null = null;
   private readonly stuckTaskTimeoutMs = 30 * 60 * 1000;
 
   constructor(
     private readonly database: AppDatabase,
-    private readonly onDataChanged: DataChangedCallback
+    private readonly onDataChanged: DataChangedCallback,
+    private readonly chromePool: ChromePool
   ) {
     this.scheduler = new AccountTaskScheduler(
       () => this.database.getSettings().maxConcurrentAccounts,
@@ -56,7 +55,7 @@ export class GeminiImageExecutor {
 
   startStuckTaskWatcher(intervalMs = 60 * 1000) {
     if (this.stuckTaskTimer) return;
-    // 重启后执行窗口已被销毁，遗留的 accepted/running 任务不再可能继续，
+    // 重启后执行标签页已被销毁，遗留的 accepted/running 任务不再可能继续，
     // 一律标记失败并退回额度、释放账号，避免账号被永久卡在 busy。
     this.failOrphanedTasksOnStartup();
     this.scanStuckTasks();
@@ -114,9 +113,9 @@ export class GeminiImageExecutor {
         message: "任务运行超过 30 分钟无返回数据，已自动结束"
       });
       this.database.updateAccount({ id: request.accountId!, currentStatus: "idle" });
-      const win = this.activeWindows.get(request.requestId);
-      if (win && !win.isDestroyed()) win.close();
-      this.activeWindows.delete(request.requestId);
+      const page = this.activePages.get(request.requestId);
+      if (page) void page.close().catch(() => undefined);
+      this.activePages.delete(request.requestId);
     }
   }
 
@@ -141,83 +140,85 @@ export class GeminiImageExecutor {
     }
 
     const settings = this.database.getSettings();
-    let win: BrowserWindow | null = null;
+    let page: PageSession | null = null;
     let submitted = false;
     let keepWindowOpen = false;
 
     try {
-      await this.updateProgress(requestId, "running", "正在打开 Gemini 执行窗口");
+      await this.updateProgress(requestId, "running", "正在打开 Gemini 执行页面");
       this.database.updateAccount({ id: account.id, currentStatus: "busy" });
 
-      win = await this.createExecutionWindow(account, settings);
-      this.activeWindows.set(requestId, win);
-      await loadUrl(win, chatUrlForAppType(settings, account.appType));
-      await wait(2500);
+      const entryUrl = chatUrlForAppType(settings, account.appType);
+      page = await this.chromePool.openPage(account, entryUrl);
+      this.activePages.set(requestId, page);
+      await page.waitForLoad();
 
-      if (await looksLoggedOut(win)) {
+      // 页面骨架（输入框或登录入口）出现后再判定，避免慢代理下页面还没渲染完就误判。
+      const sessionState = await waitForGeminiSession(page, 15000);
+      if (sessionState === "logged_out") {
         this.database.updateAccount({
           id: account.id,
           loginStatus: "logged_out",
           currentStatus: "login_required"
         });
         keepWindowOpen = true;
-        if (!win.isVisible()) win.show();
-        throw new Error("Gemini 账号未登录，已打开登录窗口，请登录后重试");
+        throw new Error("Gemini 账号未登录，已打开登录标签页，请在真实浏览器登录后重试");
       }
 
       await this.updateProgress(requestId, "running", "正在定位 Gemini 输入框");
       const referenceImagePaths = request.referenceImagePaths;
       if (referenceImagePaths.length) {
-        await uploadReferenceImage(win, referenceImagePaths);
+        await uploadReferenceImage(page, referenceImagePaths);
       }
 
       // 指定比例时，先进入图片生成模式（点「建立图像」），再设置比例，最后输入提示词。
       if (request.aspectRatio) {
         await this.updateProgress(requestId, "running", "正在切换到图片生成模式");
-        await enterImageMode(win);
+        await enterImageMode(page);
         await this.updateProgress(requestId, "running", `正在设置图片比例 ${request.aspectRatio}`);
-        await setImageAspectRatio(win, request.aspectRatio);
+        await setImageAspectRatio(page, request.aspectRatio);
       }
 
-      const baselineUrls = await collectPageImageUrls(win);
-      await fillPrompt(win, request.prompt);
+      const baselineUrls = await collectPageImageUrls(page);
+      await fillPrompt(page, request.prompt);
 
       await this.updateProgress(requestId, "running", "正在提交 Gemini 图片生成");
 
       // 提交 + 确认，最多尝试 3 次（回车/点按钮可能因渲染时序偶发未生效）。
       let sent = false;
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        await submitPrompt(win);
+        await submitPrompt(page);
         await wait(1200);
-        if (await promptSubmitted(win)) {
+        if (await promptSubmitted(page)) {
           sent = true;
           break;
         }
       }
 
       if (!sent) {
-        const state = await describeComposerState(win);
+        const state = await describeComposerState(page);
         throw new GeminiPageFailureError(`提交后未检测到提示词已发送。${state}`, "submission_failed");
       }
       submitted = true;
 
       await this.updateProgress(requestId, "running", "已提交，等待 Gemini 生成图片");
-      const newImageUrls = await waitForResultImages(win, baselineUrls, settings.generationTimeoutSeconds);
+      const newImageUrls = await waitForResultImages(page, baselineUrls, settings.generationTimeoutSeconds);
       if (!newImageUrls.length) {
         throw new GeminiPageFailureError("Gemini 未返回可下载的生成图片", "generation_failed");
       }
 
-      await this.updateProgress(requestId, "running", `已获取 ${newImageUrls.length} 张图片，正在保存到本地`);
-      const outputImagePaths = await downloadImages(win, settings, requestId, newImageUrls);
+      await this.updateProgress(requestId, "running", `已获取 ${newImageUrls.length} 张图片，正在处理`);
+      const outputImagePaths = await captureImages(page, requestId, newImageUrls);
       if (!outputImagePaths.length) {
         throw new GeminiPageFailureError("图片下载或保存失败", "generation_failed");
       }
 
-      await this.updateProgress(requestId, "success", `图片生成完成，已保存 ${outputImagePaths.length} 张到本地`, outputImagePaths);
+      await this.updateProgress(requestId, "success", `图片生成完成，已生成 ${outputImagePaths.length} 张图片`, outputImagePaths);
       this.database.updateAccount({ id: account.id, currentStatus: "idle" });
 
       if (settings.autoCloseExecutorWindow && !settings.showExecutorWindow) {
-        win.close();
+        await page.close().catch(() => undefined);
+        page = null;
       }
     } catch (error) {
       const message = errorMessage(error);
@@ -229,45 +230,16 @@ export class GeminiImageExecutor {
       await this.failRequest(request, message, refundQuota);
       this.database.updateAccount({
         id: account.id,
-        currentStatus: /未登录|登录/.test(message) ? "login_required" : "idle"
+        currentStatus: /未登录|未登入|not logged in/i.test(message) ? "login_required" : "idle"
       });
       this.onDataChanged();
-      if (win && !settings.showExecutorWindow && !keepWindowOpen && !win.isDestroyed()) {
-        win.close();
+      if (page && !settings.showExecutorWindow && !keepWindowOpen) {
+        await page.close().catch(() => undefined);
+        page = null;
       }
     } finally {
-      this.activeWindows.delete(requestId);
+      this.activePages.delete(requestId);
     }
-  }
-
-  private async createExecutionWindow(account: Account, settings: AppSettings): Promise<BrowserWindow> {
-    const ses = session.fromPartition(account.partition);
-    const validation = validateGeminiProxyUrl(settings.geminiProxyUrl);
-    if (!validation.ok) throw new Error(validation.error);
-    ses.setProxy({ proxyRules: validation.rules, proxyBypassRules: GEMINI_PROXY_BYPASS });
-    ses.setUserAgent(account.userAgent);
-
-    const preloadDir = path.join(app.getPath("userData"), "fingerprint-preloads");
-    await fs.mkdir(preloadDir, { recursive: true });
-    const preloadPath = path.join(preloadDir, `${account.id}.cjs`);
-    await fs.writeFile(preloadPath, buildFingerprintPreloadScript(account, { aggressive: settings.aggressiveFingerprint }), "utf-8");
-    ses.setPreloads([preloadPath]);
-
-    const titleName = account.remark || account.name;
-    const siteLabel = appTypeLabel(account.appType);
-    return new BrowserWindow({
-      width: 1320,
-      height: 860,
-      show: settings.showExecutorWindow,
-      title: `${siteLabel}执行器 - ${titleName}`,
-      webPreferences: {
-        partition: account.partition,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        backgroundThrottling: false
-      }
-    });
   }
 
   private async updateProgress(
@@ -303,48 +275,43 @@ export class GeminiImageExecutor {
 
 // —— 页面交互 ——
 
-async function loadUrl(win: BrowserWindow, url: string, timeoutMs = 30000) {
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const cleanup = () => {
-      win.webContents.removeListener("did-finish-load", onFinish);
-      win.webContents.removeListener("did-fail-load", onFail);
-      if (timer) clearTimeout(timer);
-    };
-    const finish = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      callback();
-    };
-    const onFinish = () => finish(resolve);
-    const onFail = (_event: Electron.Event, _code: number, description: string) => {
-      finish(() => reject(new Error(`Gemini 页面加载失败：${description}`)));
-    };
-    win.webContents.once("did-finish-load", onFinish);
-    win.webContents.once("did-fail-load", onFail);
-    timer = setTimeout(() => {
-      finish(() => reject(new Error(`Gemini 页面加载超时（${Math.ceil(timeoutMs / 1000)} 秒）`)));
-      if (!win.isDestroyed()) win.webContents.stop();
-    }, timeoutMs);
-    void win.loadURL(url).catch((error) => {
-      finish(() => reject(error instanceof Error ? error : new Error(String(error))));
-    });
-  });
+/**
+ * 等待 Gemini 页面骨架就绪并判定会话状态。
+ * 未登录时页面同样有输入框，所以每轮先判登录入口，再判输入框是否可用。
+ */
+async function waitForGeminiSession(page: PageSession, timeoutMs: number): Promise<"ready" | "logged_out" | "unknown"> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await looksLoggedOut(page)) return "logged_out";
+    if (await findComposerPoint(page)) return "ready";
+    if (Date.now() >= deadline) return "unknown";
+    await wait(700);
+  }
 }
 
-async function looksLoggedOut(win: BrowserWindow) {
-  return runPageScript<boolean>(win, `
+async function looksLoggedOut(page: PageSession) {
+  return runPageScript<boolean>(page, `
     (() => {
-      const text = document.body?.innerText || "";
-      return /Sign in to Gemini|Sign in|请先登录|登录 Gemini/.test(text);
+      // 未登录时 Gemini 侧边栏会显示「登录/登入」入口和「登录即可保存活动记录」之类的提示，
+      // 且语种随账号环境变化（简体/繁体/英文），这里把三种写法都覆盖。
+      const text = (document.body?.innerText || "").replace(/\\s+/g, " ");
+      if (/Sign in to Gemini|请先登录|请先登入|登录 Gemini|登入 Gemini/.test(text)) return true;
+      if (/(登录|登入|登錄)即可(保存|体验)/.test(text)) return true;
+
+      // 兜底：可见的「登录/登入/Sign in」按钮。已登录时该位置是账号头像。
+      const controls = Array.from(document.querySelectorAll("gem-button, button, a"));
+      return controls.some((el) => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const label = (el.textContent || "").trim();
+        return /^(登录|登入|登錄|Sign in)$/i.test(label);
+      });
     })()
   `);
 }
 
-async function collectPageImageUrls(win: BrowserWindow) {
-  return runPageScript<string[]>(win, `
+async function collectPageImageUrls(page: PageSession) {
+  return runPageScript<string[]>(page, `
     (() => Array.from(document.querySelectorAll('img'))
       .filter((img) => {
         const rect = img.getBoundingClientRect();
@@ -356,7 +323,7 @@ async function collectPageImageUrls(win: BrowserWindow) {
   `);
 }
 
-async function uploadReferenceImage(win: BrowserWindow, imagePaths: string[]) {
+async function uploadReferenceImage(page: PageSession, imagePaths: string[]) {
   const resolvedPaths = imagePaths.map((p) => path.resolve(p));
   for (const resolvedPath of resolvedPaths) {
     const stat = await fs.stat(resolvedPath).catch(() => null);
@@ -364,10 +331,10 @@ async function uploadReferenceImage(win: BrowserWindow, imagePaths: string[]) {
   }
 
   // 打开附件/上传菜单，再对出现的 file input 批量注入文件。
-  await clickByKeywords(win, ["上传", "添加图片", "附件", "Attach", "upload image", "image"]);
+  await clickByKeywords(page, ["上传", "添加图片", "附件", "Attach", "upload image", "image"]);
   await wait(1000);
 
-  if (await setFileInputs(win, resolvedPaths)) {
+  if (await setFileInputs(page, resolvedPaths)) {
     await wait(2000 + Math.min(resolvedPaths.length, 10) * 800);
     return;
   }
@@ -375,53 +342,42 @@ async function uploadReferenceImage(win: BrowserWindow, imagePaths: string[]) {
   throw new Error("没有找到 Gemini 页面的图片上传控件");
 }
 
-async function setFileInputs(win: BrowserWindow, filePaths: string[]): Promise<boolean> {
-  const debug = win.webContents.debugger;
-  let attachedHere = false;
-  try {
-    if (!debug.isAttached()) {
-      debug.attach("1.3");
-      attachedHere = true;
-    }
-    const documentResult = await debug.sendCommand("DOM.getDocument", { depth: -1, pierce: true }) as {
-      root: { nodeId: number };
-    };
-    const inputs = await debug.sendCommand("DOM.querySelectorAll", {
-      nodeId: documentResult.root.nodeId,
-      selector: GEMINI_FILE_INPUT_SELECTOR
-    }) as { nodeIds: number[] };
-
-    if (!inputs.nodeIds.length) return false;
-    await debug.sendCommand("DOM.setFileInputFiles", {
-      nodeId: inputs.nodeIds[0],
-      files: filePaths
-    });
-    return true;
-  } finally {
-    if (attachedHere && debug.isAttached()) debug.detach();
-  }
+async function setFileInputs(page: PageSession, filePaths: string[]): Promise<boolean> {
+  return page.setFileInputFiles(GEMINI_FILE_INPUT_SELECTOR, filePaths);
 }
 
-const GEMINI_ASPECT_RATIOS = ["1:1", "9:16", "3:4", "4:3", "16:9"] as const;
-
 /** 进入图片生成模式：先点模型选择器展开菜单，再点「建立图像 / Create image」。 */
-async function enterImageMode(win: BrowserWindow) {
-  if (!(await clickModelPicker(win))) {
-    const controls = await describePageControls(win);
+async function enterImageMode(page: PageSession) {
+  // 冷加载时模型选择器（simplified-input-menu）会晚于输入框出现，轮询重试最多 ~10s。
+  let clicked = false;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    if (await clickModelPicker(page)) {
+      clicked = true;
+      break;
+    }
+    await wait(1000);
+  }
+  if (!clicked) {
+    const controls = await describePageControls(page);
     throw new Error(`未找到模型选择器按钮。可见控件：${controls}`);
   }
-  await wait(900);
 
-  if (await clickByExactText(win, [
-    "建立圖像", "建立图像", "創建圖像", "创建图像", "生成圖像", "生成图像", "生成圖片", "生成图片", "Create image"
-  ])) return;
-  const controls = await describePageControls(win);
+  // 菜单项异步渲染，轮询重试点击图片模式项（覆盖简繁英及新版「图片/圖片」）。
+  const imageModeLabels = [
+    "建立圖像", "建立图像", "創建圖像", "创建图像", "生成圖像", "生成图像",
+    "生成圖片", "生成图片", "圖片", "图片", "图像", "Create image", "Image", "Image generation"
+  ];
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    if (await clickByExactText(page, imageModeLabels)) return;
+    await wait(1000);
+  }
+  const controls = await describePageControls(page);
   throw new Error(`未找到「建立图像」图片模式控件。可见控件：${controls}`);
 }
 
 /** 点模型选择器按钮：稳定结构 simplified-input-menu > gem-icon-button。 */
-async function clickModelPicker(win: BrowserWindow): Promise<boolean> {
-  return runPageScript<boolean>(win, `
+async function clickModelPicker(page: PageSession): Promise<boolean> {
+  return runPageScript<boolean>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -444,32 +400,42 @@ async function clickModelPicker(win: BrowserWindow): Promise<boolean> {
 }
 
 /** 在图片模式下设置比例：先等比例控件出现，再点它展开下拉，最后选比例选项（带重试）。 */
-async function setImageAspectRatio(win: BrowserWindow, ratio: string) {
-  await waitForRatioControl(win);
+async function setImageAspectRatio(page: PageSession, ratio: string) {
+  await waitForRatioControl(page);
 
-  if (!(await clickRatioControl(win))) {
-    const controls = await describePageControls(win);
+  // 冷加载时比例控件（input-companion-chip）晚于图片模式出现，轮询重试最多 ~20s。
+  let ratioControlClicked = false;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (await clickRatioControl(page)) {
+      ratioControlClicked = true;
+      break;
+    }
+    await wait(1000);
+  }
+
+  if (!ratioControlClicked) {
+    const controls = await describePageControls(page);
     throw new Error(`未找到图片比例控件。可见控件：${controls}`);
   }
 
   // 下拉可能因动画/渲染延迟未立即展开，尝试多次：点开 → 选选项。
   for (let attempt = 0; attempt < 4; attempt += 1) {
     await wait(attempt === 0 ? 1200 : 800);
-    if (await clickAspectRatioOption(win, ratio)) {
+    if (await clickAspectRatioOption(page, ratio)) {
       await wait(900);
       return;
     }
     // 选项没出现，再点一次比例控件展开下拉。
-    await clickRatioControl(win).catch(() => undefined);
+    await clickRatioControl(page).catch(() => undefined);
   }
 
-  const state = await describeRatioState(win);
+  const state = await describeRatioState(page);
   throw new Error(`未找到比例选项 ${ratio}。${state}`);
 }
 
 /** 针对比例控件做专项诊断：列出 input-companion 里的 chip 与页面上所有比例样文本元素。 */
-async function describeRatioState(win: BrowserWindow): Promise<string> {
-  return runPageScript<string>(win, `
+async function describeRatioState(page: PageSession): Promise<string> {
+  return runPageScript<string>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -497,13 +463,13 @@ async function describeRatioState(win: BrowserWindow): Promise<string> {
 }
 
 /** 有界等待比例控件挂载（点「建立图像」后页面异步渲染 input-companion）。 */
-async function waitForRatioControl(win: BrowserWindow) {
+async function waitForRatioControl(page: PageSession) {
   try {
     await waitForReadiness({
       stage: "gemini_ratio_control",
       stableSamples: 1,
       timeoutMs: 8000,
-      probe: async () => runPageScript<boolean>(win, `(() => Boolean(document.querySelector('input-companion-chip > gem-button')))()`)
+      probe: async () => runPageScript<boolean>(page, `(() => Boolean(document.querySelector('input-companion-chip > gem-button')))()`)
     });
   } catch {
     // 超时也继续，clickRatioControl 会用详细诊断报错。
@@ -511,8 +477,8 @@ async function waitForRatioControl(win: BrowserWindow) {
 }
 
 /** 点击比例控件：定位到「顯示比例 / 比例 / aspect」chip 里的 gem-button，用 CDP 真实点击。 */
-async function clickRatioControl(win: BrowserWindow): Promise<boolean> {
-  const point = await runPageScript<{ x: number; y: number } | null>(win, `
+async function clickRatioControl(page: PageSession): Promise<boolean> {
+  const point = await runPageScript<{ x: number; y: number } | null>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -530,12 +496,12 @@ async function clickRatioControl(win: BrowserWindow): Promise<boolean> {
     })()
   `);
   if (!point) return false;
-  await cdpMouseClick(win, point.x, point.y);
+  await cdpMouseClick(page, point.x, point.y);
   return true;
 }
 
-async function clickAspectRatioOption(win: BrowserWindow, ratio: string): Promise<boolean> {
-  const point = await runPageScript<{ x: number; y: number } | null>(win, `
+async function clickAspectRatioOption(page: PageSession, ratio: string): Promise<boolean> {
+  const point = await runPageScript<{ x: number; y: number } | null>(page, `
     (() => {
       const ratio = ${JSON.stringify(ratio)};
       const normalize = (s) => (s || '').replace(/\\s+/g, ' ').trim();
@@ -555,13 +521,13 @@ async function clickAspectRatioOption(win: BrowserWindow, ratio: string): Promis
     })()
   `);
   if (!point) return false;
-  await cdpMouseClick(win, point.x, point.y);
+  await cdpMouseClick(page, point.x, point.y);
   return true;
 }
 
 /** 按精确文本点击一个可见控件（用于「建立图像」这类菜单项）。 */
-async function clickByExactText(win: BrowserWindow, labels: string[]): Promise<boolean> {
-  return runPageScript<boolean>(win, `
+async function clickByExactText(page: PageSession, labels: string[]): Promise<boolean> {
+  return runPageScript<boolean>(page, `
     (() => {
       const labels = ${JSON.stringify(labels)};
       const normalize = (s) => (s || '').replace(/\\s+/g, ' ').trim();
@@ -582,8 +548,8 @@ async function clickByExactText(win: BrowserWindow, labels: string[]): Promise<b
 }
 
 /** 失败时把页面上可见的可点击控件和文本选项 dump 出来，用于定位真实选择器。 */
-async function describePageControls(win: BrowserWindow): Promise<string> {
-  return runPageScript<string>(win, `
+async function describePageControls(page: PageSession): Promise<string> {
+  return runPageScript<string>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -605,35 +571,34 @@ async function describePageControls(win: BrowserWindow): Promise<string> {
   `);
 }
 
-async function fillPrompt(win: BrowserWindow, prompt: string) {
+async function fillPrompt(page: PageSession, prompt: string) {
   const typedPrompt = prompt.replace(/\s*\n+\s*/g, "，").trim();
-  const target = await waitForComposerTarget(win);
+  const target = await waitForComposerTarget(page);
   if (!target) throw new Error("没有找到 Gemini 提示词输入框");
 
-  await sendMouseClick(win, target.x, target.y);
-  await focusComposer(win);
-  await sendKeyboard(win, "A", ["control"], 100);
-  await sendKeyboard(win, "A", ["meta"], 100);
-  await sendKeyboard(win, "Backspace", undefined, 100);
-  await win.webContents.insertText(typedPrompt);
+  await sendMouseClick(page, target.x, target.y);
+  await focusComposer(page);
+  await sendKeyboard(page, "A", ["control"], 100);
+  await sendKeyboard(page, "Backspace", undefined, 100);
+  await page.insertText(typedPrompt);
   await wait(900);
 }
 
-async function submitPrompt(win: BrowserWindow) {
+async function submitPrompt(page: PageSession) {
   // 1. 回车提交（composer 此时仍聚焦，Gemini 中 Enter=发送）。
-  await cdpKeyEnter(win);
+  await cdpKeyEnter(page);
   await wait(800);
 
   // 2. 再点发送按钮兜底（若回车未生效）。
-  const point = await findSendButtonPoint(win);
+  const point = await findSendButtonPoint(page);
   if (point) {
-    await cdpMouseClick(win, point.x, point.y);
+    await cdpMouseClick(page, point.x, point.y);
   }
 }
 
 /** 按文本定位发送按钮（傳送/发送/發送/送出/send），返回中心坐标。 */
-async function findSendButtonPoint(win: BrowserWindow): Promise<{ x: number; y: number } | null> {
-  return runPageScript<{ x: number; y: number } | null>(win, `
+async function findSendButtonPoint(page: PageSession): Promise<{ x: number; y: number } | null> {
+  return runPageScript<{ x: number; y: number } | null>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -654,8 +619,8 @@ async function findSendButtonPoint(win: BrowserWindow): Promise<{ x: number; y: 
   `);
 }
 
-async function promptSubmitted(win: BrowserWindow) {
-  return runPageScript<boolean>(win, `
+async function promptSubmitted(page: PageSession) {
+  return runPageScript<boolean>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -674,8 +639,8 @@ async function promptSubmitted(win: BrowserWindow) {
 }
 
 /** 提交失败时 dump 输入框内容与页面上可见的按钮（重点看发送按钮）。 */
-async function describeComposerState(win: BrowserWindow): Promise<string> {
-  return runPageScript<string>(win, `
+async function describeComposerState(page: PageSession): Promise<string> {
+  return runPageScript<string>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -700,22 +665,22 @@ async function describeComposerState(win: BrowserWindow): Promise<string> {
   `);
 }
 
-async function waitForComposerTarget(win: BrowserWindow): Promise<{ x: number; y: number } | null> {
+async function waitForComposerTarget(page: PageSession): Promise<{ x: number; y: number } | null> {
   try {
     await waitForReadiness({
       stage: "gemini_composer",
       stableSamples: 1,
       timeoutMs: COMPOSER_WAIT_MS,
-      probe: async () => Boolean(await findComposerPoint(win))
+      probe: async () => Boolean(await findComposerPoint(page))
     });
-    return findComposerPoint(win);
+    return findComposerPoint(page);
   } catch {
     return null;
   }
 }
 
-async function findComposerPoint(win: BrowserWindow): Promise<{ x: number; y: number } | null> {
-  return runPageScript<{ x: number; y: number } | null>(win, `
+async function findComposerPoint(page: PageSession): Promise<{ x: number; y: number } | null> {
+  return runPageScript<{ x: number; y: number } | null>(page, `
     (() => {
       const editors = Array.from(document.querySelectorAll(${JSON.stringify(GEMINI_COMPOSER_SELECTOR)}));
       const visible = (el) => {
@@ -733,8 +698,8 @@ async function findComposerPoint(win: BrowserWindow): Promise<{ x: number; y: nu
   `);
 }
 
-async function focusComposer(win: BrowserWindow) {
-  await runPageScript(win, `
+async function focusComposer(page: PageSession) {
+  await runPageScript(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -757,14 +722,14 @@ async function focusComposer(win: BrowserWindow) {
   `);
 }
 
-async function waitForResultImages(win: BrowserWindow, baselineUrls: string[], timeoutSeconds: number) {
+async function waitForResultImages(page: PageSession, baselineUrls: string[], timeoutSeconds: number) {
   const timeoutMs = Math.min(Math.max(timeoutSeconds, 60), 3600) * 1000;
   const start = Date.now();
   let stableCount = 0;
   let lastNewUrls: string[] = [];
 
   while (Date.now() - start < timeoutMs) {
-    const currentUrls = await collectPageImageUrls(win);
+    const currentUrls = await collectPageImageUrls(page);
     const newUrls = pickNewImageUrls(currentUrls, baselineUrls);
 
     if (newUrls.length) {
@@ -780,7 +745,7 @@ async function waitForResultImages(win: BrowserWindow, baselineUrls: string[], t
     }
 
     // 检查是否出现明确失败文案，立即结束空等。
-    const text = await getPageText(win);
+    const text = await getPageText(page);
     const code = classifyGeminiFailure(text);
     if (code !== "unknown") {
       throw new GeminiPageFailureError(`Gemini 返回失败：${text.slice(0, 160)}`, code);
@@ -788,7 +753,7 @@ async function waitForResultImages(win: BrowserWindow, baselineUrls: string[], t
 
     // 超过 180 秒仍未检测到稳定结果图片，dump 诊断后失败，避免空等 30 分钟。
     if (Date.now() - start > 180 * 1000) {
-      const diag = await describeResultImages(win);
+      const diag = await describeResultImages(page);
       throw new GeminiPageFailureError(`等待 180 秒未检测到结果图片。${diag}`, "generation_failed");
     }
     await wait(3000);
@@ -797,8 +762,8 @@ async function waitForResultImages(win: BrowserWindow, baselineUrls: string[], t
 }
 
 /** dump 页面上所有 img / canvas / 大背景图，用于定位结果图片的真实渲染方式。 */
-async function describeResultImages(win: BrowserWindow): Promise<string> {
-  return runPageScript<string>(win, `
+async function describeResultImages(page: PageSession): Promise<string> {
+  return runPageScript<string>(page, `
     (() => {
       const imgs = Array.from(document.querySelectorAll('img')).map((img) => {
         const r = img.getBoundingClientRect();
@@ -823,35 +788,37 @@ async function describeResultImages(win: BrowserWindow): Promise<string> {
   `);
 }
 
-async function downloadImages(
-  win: BrowserWindow,
-  settings: AppSettings,
+/** 抓取图片字节并存内存，返回可经本地 HTTP 访问的相对路径。 */
+async function captureImages(
+  page: PageSession,
   requestId: string,
   urls: string[]
 ): Promise<string[]> {
-  const outputDir = resolveImageOutputDir(settings);
-  await fs.mkdir(outputDir, { recursive: true });
   const results: string[] = [];
-
   for (let index = 0; index < urls.length; index += 1) {
-    const url = urls[index];
-    const savePath = path.join(outputDir, `${requestId}-${String(index + 1).padStart(2, "0")}.jpg`);
-    let saved: string | null = null;
-    if (/^https?:/i.test(url)) {
-      saved = await downloadViaWebContents(win, url, savePath).catch(() => null);
-    } else {
-      // blob: / data: URL 无法走 downloadURL，改为在渲染进程 fetch 后转 base64 落盘。
-      saved = (await downloadBlobImage(win, url, savePath)) ? savePath : null;
-    }
-    if (saved) results.push(savePath);
+    const captured = await captureImageBytes(page, urls[index]);
+    if (!captured) continue;
+    const id = `${requestId}-${index}`;
+    putImage(id, captured.bytes, captured.contentType);
+    results.push(`/v1/images/files/${id}`);
   }
-
   return results;
 }
 
-/** 在渲染进程里把 blob:/data: 图片导出为 data URL，再由主进程写盘。 */
-async function downloadBlobImage(win: BrowserWindow, url: string, savePath: string): Promise<boolean> {
-  const dataUrl = await runPageScript<string | null>(win, `
+async function captureImageBytes(
+  page: PageSession,
+  url: string
+): Promise<{ bytes: Buffer; contentType: string } | null> {
+  if (/^https?:/i.test(url)) return captureHttpBytes(page, url);
+  return captureBlobBytes(page, url);
+}
+
+/** 在页面里把 blob:/data: 图片导出为 data URL，转成字节返回。 */
+async function captureBlobBytes(
+  page: PageSession,
+  url: string
+): Promise<{ bytes: Buffer; contentType: string } | null> {
+  const dataUrl = await runPageScript<string | null>(page, `
     (async () => {
       const targetUrl = ${JSON.stringify(url)};
       // 方案1：从对应 img 元素用 canvas 导出（即使 blob 被 revoke 也能拿到已解码像素）。
@@ -885,67 +852,53 @@ async function downloadBlobImage(win: BrowserWindow, url: string, savePath: stri
       }
     })()
   `);
-  if (!dataUrl) return false;
+  if (!dataUrl) return null;
   const comma = dataUrl.indexOf(",");
-  if (comma < 0) return false;
-  await fs.writeFile(savePath, Buffer.from(dataUrl.slice(comma + 1), "base64"));
-  return true;
+  if (comma < 0) return null;
+  const contentType = dataUrl.slice(5, comma).split(";")[0] || "image/jpeg";
+  return { bytes: Buffer.from(dataUrl.slice(comma + 1), "base64"), contentType };
 }
 
-function resolveImageOutputDir(settings: AppSettings) {
-  const configured = settings.imageOutputDir?.trim();
-  return configured || path.join(app.getPath("userData"), "generated-images");
-}
-
-function downloadViaWebContents(win: BrowserWindow, url: string, savePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const downloadSession = win.webContents.session;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      downloadSession.removeListener("will-download", handler);
-      reject(new Error(`图片下载超时：${url}`));
-    }, 60000);
-
-    const handler = (_event: Electron.Event, item: Electron.DownloadItem) => {
-      item.setSavePath(savePath);
-      item.once("done", (_doneEvent, state) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        downloadSession.removeListener("will-download", handler);
-        if (state === "completed") resolve(savePath);
-        else reject(new Error(`图片下载失败：${state}`));
-      });
-    };
-
-    downloadSession.once("will-download", handler);
-    win.webContents.downloadURL(url);
-  });
-}
-
-async function getPageText(win: BrowserWindow) {
-  return runPageScript<string>(win, `(document.body?.innerText || "").replace(/\\s+/g, " ").trim()`);
-}
-
-async function runPageScript<T>(win: BrowserWindow, script: string): Promise<T> {
-  return win.webContents.executeJavaScript(script, true) as Promise<T>;
-}
-
-async function clickBySelector(win: BrowserWindow, selector: string): Promise<boolean> {
-  return runPageScript<boolean>(win, `
-    (() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return false;
-      (el instanceof HTMLElement ? el : el).click();
-      return true;
+/** http 图片在页面上下文里 fetch（带 Cookie 与代理），转 base64 返回。 */
+async function captureHttpBytes(
+  page: PageSession,
+  url: string
+): Promise<{ bytes: Buffer; contentType: string } | null> {
+  const dataUrl = await runPageScript<string | null>(page, `
+    (async () => {
+      try {
+        const res = await fetch(${JSON.stringify(url)}, { credentials: "include" });
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return 'data:' + (res.headers.get('content-type') || 'image/jpeg') + ';base64,' + btoa(binary);
+      } catch (e) {
+        return null;
+      }
     })()
   `);
+  if (!dataUrl) return null;
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) return null;
+  const contentType = dataUrl.slice(5, comma).split(";")[0] || "image/jpeg";
+  return { bytes: Buffer.from(dataUrl.slice(comma + 1), "base64"), contentType };
 }
 
-async function clickByKeywords(win: BrowserWindow, keywords: string[]): Promise<boolean> {
-  return runPageScript<boolean>(win, `
+async function getPageText(page: PageSession) {
+  return runPageScript<string>(page, `(document.body?.innerText || "").replace(/\\s+/g, " ").trim()`);
+}
+
+async function runPageScript<T>(page: PageSession, script: string): Promise<T> {
+  return page.evaluate<T>(script);
+}
+
+async function clickByKeywords(page: PageSession, keywords: string[]): Promise<boolean> {
+  return runPageScript<boolean>(page, `
     (() => {
       const keywords = ${JSON.stringify(keywords)};
       const visible = (el) => {
@@ -966,56 +919,41 @@ async function clickByKeywords(win: BrowserWindow, keywords: string[]): Promise<
   `);
 }
 
-async function sendMouseClick(win: BrowserWindow, x: number, y: number) {
-  win.webContents.sendInputEvent({ type: "mouseMove", x, y });
-  await wait(80);
-  win.webContents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-  win.webContents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+async function sendMouseClick(page: PageSession, x: number, y: number) {
+  await page.mouseClick(x, y);
   await wait(200);
 }
 
-/** 用 CDP Input.dispatchMouseEvent 派发真实鼠标点击（隐藏窗口下也比 sendInputEvent 可靠）。 */
-async function cdpMouseClick(win: BrowserWindow, x: number, y: number): Promise<void> {
-  const debug = win.webContents.debugger;
-  let attachedHere = false;
-  try {
-    if (!debug.isAttached()) {
-      debug.attach("1.3");
-      attachedHere = true;
-    }
-    await debug.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    await debug.sendCommand("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
-    await debug.sendCommand("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
-  } finally {
-    if (attachedHere && debug.isAttached()) debug.detach();
-  }
+/** 用 CDP Input.dispatchMouseEvent 派发真实鼠标点击。 */
+async function cdpMouseClick(page: PageSession, x: number, y: number): Promise<void> {
+  await page.mouseClick(x, y);
 }
 
 /** 用 CDP Input.dispatchKeyEvent 派发回车（composer 聚焦时提交）。 */
-async function cdpKeyEnter(win: BrowserWindow): Promise<void> {
-  const debug = win.webContents.debugger;
-  let attachedHere = false;
-  try {
-    if (!debug.isAttached()) {
-      debug.attach("1.3");
-      attachedHere = true;
-    }
-    await debug.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-    await debug.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-  } finally {
-    if (attachedHere && debug.isAttached()) debug.detach();
-  }
+async function cdpKeyEnter(page: PageSession): Promise<void> {
+  await page.keyEvent("keyDown", "Enter", { code: "Enter", windowsVirtualKeyCode: 13 });
+  await page.keyEvent("keyUp", "Enter", { code: "Enter", windowsVirtualKeyCode: 13 });
+}
+
+const MODIFIER_BITS: Record<string, number> = { alt: 1, control: 2, meta: 4, shift: 8 };
+
+function keySpec(key: string): { key: string; code: string; vk: number } {
+  if (key === "Backspace") return { key: "Backspace", code: "Backspace", vk: 8 };
+  if (key === "Enter") return { key: "Enter", code: "Enter", vk: 13 };
+  const upper = key.toUpperCase();
+  return { key: upper.toLowerCase(), code: `Key${upper}`, vk: upper.charCodeAt(0) };
 }
 
 async function sendKeyboard(
-  win: BrowserWindow,
-  keyCode: string,
+  page: PageSession,
+  key: string,
   modifiers?: Array<"control" | "meta" | "shift" | "alt">,
   settleMs = 700
 ) {
-  win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
-  await wait(80);
-  win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+  const bits = (modifiers ?? []).reduce((acc, m) => acc + (MODIFIER_BITS[m] ?? 0), 0);
+  const spec = keySpec(key);
+  await page.keyEvent("keyDown", spec.key, { code: spec.code, windowsVirtualKeyCode: spec.vk, modifiers: bits });
+  await page.keyEvent("keyUp", spec.key, { code: spec.code, windowsVirtualKeyCode: spec.vk, modifiers: bits });
   await wait(settleMs);
 }
 

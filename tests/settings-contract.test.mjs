@@ -66,7 +66,6 @@ test('keeps gemini defaults and clamps image cost', () => {
   assert.equal(settings.geminiChatUrl, DEFAULT_SETTINGS.geminiChatUrl)
   assert.equal(settings.geminiProxyUrl, '')
   assert.equal(settings.imageCost, 1)
-  assert.equal(settings.imageOutputDir, '')
 
   assert.equal(normalizeSettings({ imageCost: 0 }).imageCost, 1)
   assert.equal(normalizeSettings({ imageCost: 99999 }).imageCost, 1000)

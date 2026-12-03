@@ -13,6 +13,8 @@ const api = {
     // 在系统默认浏览器打开登录页（绕开 Google 对嵌入浏览器的封堵），
     // 登录后把 Cookie 导回来写进该账号的隔离分区。
     openExternalLogin: (id: number) => ipcRenderer.invoke("accounts:open-external-login", id),
+    // Gemini：在该账号的真实浏览器隔离上下文里打开登录页。
+    openPoolLogin: (id: number) => ipcRenderer.invoke("accounts:open-pool-login", id),
     importCookies: (id: number, raw: string) => ipcRenderer.invoke("accounts:import-cookies", id, raw),
     detectLogin: (id: number) => ipcRenderer.invoke("accounts:detect-login", id),
     detectAll: () => ipcRenderer.invoke("accounts:detect-all"),

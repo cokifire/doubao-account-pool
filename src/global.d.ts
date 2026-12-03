@@ -23,6 +23,7 @@ declare global {
         open: (id: number) => Promise<void>;
         relogin: (id: number) => Promise<boolean>;
         openExternalLogin: (id: number) => Promise<string>;
+        openPoolLogin: (id: number) => Promise<string>;
         importCookies: (id: number, raw: string) => Promise<CookieImportResult>;
         detectLogin: (id: number) => Promise<Account>;
         detectAll: () => Promise<Account[]>;

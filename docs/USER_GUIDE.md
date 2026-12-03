@@ -77,7 +77,7 @@ Gemini 账号只用于图片生成，入口为 `https://gemini.google.com/app`�
 3. Gemini 禁止在 Electron 内嵌窗口里登录 Google 账号，因此用「系统浏览器登录」完成登录，再把 Cookie 导回账号池（见账号菜单）。
 4. 注意：系统浏览器登录使用**系统浏览器自己的代理**，账号池里的 Gemini 访问使用**你在配置管理中填写的代理**，两套代理是分开的，需分别确保可用。
 5. 导入 Cookie 后点“检测”，确认显示“已登录”。Gemini 登录判定需要 `SID` 与 `__Secure-1PSID`/`__Secure-3PSID` 之一，仅导出 `NID` 等普通 Cookie 不算已登录。
-6. 图片任务通过 `POST /api/generate-image` 提交，轮询 `GET /api/image-requests/:requestId`，结果只返回本地文件路径（`outputImagePaths`）。
+6. 图片任务通过 OpenAI 兼容接口 `POST /v1/images/generations` 同步提交，结果直接返回可访问的图片 URL（不落盘）。
 
 ## 4. 额度怎样计算
 

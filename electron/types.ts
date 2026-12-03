@@ -83,8 +83,6 @@ export interface AppSettings {
   geminiProxyUrl: string;
   /** Gemini 图片任务单次额度消耗。 */
   imageCost: number;
-  /** 图片生成输出目录；为空时落到 userData/generated-images。 */
-  imageOutputDir: string;
   defaultModel: DoubaoModel;
   dailyQuotaLimit: number;
   miniCost: number;

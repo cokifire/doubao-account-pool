@@ -9,9 +9,8 @@ import log from "electron-log/main.js";
 import { AppDatabase } from "./database.js";
 import { DoubaoExecutor } from "./executor.js";
 import { GeminiImageExecutor } from "./gemini-image-executor.js";
-import { toPublicApiRequest, toPublicImageRequest } from "./public-api.js";
+import { toPublicApiRequest } from "./public-api.js";
 import { normalizeGenerateInput } from "./input-contract.js";
-import { normalizeImageGenerateInput } from "./image-input-contract.js";
 import { buildFingerprintPreloadScript } from "./fingerprint.js";
 import {
   appTypeLabel,
@@ -21,6 +20,8 @@ import {
   loginCookieReForAppType
 } from "./app-site.js";
 import { GEMINI_PROXY_BYPASS, validateGeminiProxyUrl } from "./gemini-proxy.js";
+import { ChromePool } from "./chrome-pool.js";
+import type { NetworkCookie } from "./chrome-cdp.js";
 import type {
   Account,
   AccountCreateInput,
@@ -31,10 +32,11 @@ import type {
   AppSettingsUpdateInput,
   CookieImportResult,
   DoubaoModel,
-  GenerateImageRequestBody,
   GenerateRequestBody,
+  ImageAspectRatio,
   ImageRequest
 } from "./types.js";
+import { getImage } from "./image-store.js";
 import { resolveCleanVideoUrl } from "./watermark.js";
 
 const MAX_REFERENCE_IMAGES = 10;
@@ -48,6 +50,7 @@ let db: AppDatabase;
 let executor: DoubaoExecutor;
 let imageExecutor: GeminiImageExecutor;
 let apiServer: LocalApiServer;
+let chromePool: ChromePool;
 
 // 为每个账号的 partition session 应用固定的设备指纹（UA + 基础硬件参数），
 // 并为 Gemini 账号应用全局专用代理。每个 persist: partition 拥有独立 session，
@@ -217,6 +220,23 @@ class LocalApiServer {
         return;
       }
 
+      // 图片结果 URL 直接可访问（无需鉴权），用于 OpenAI 兼容接口返回的 url 字段。
+      const imageFileMatch = requestUrl.pathname.match(/^\/v1\/images\/files\/([^/]+)$/);
+      if (request.method === "GET" && imageFileMatch) {
+        const stored = getImage(decodeURIComponent(imageFileMatch[1]));
+        if (!stored) {
+          sendJson(response, 404, { error: "image not found" });
+          return;
+        }
+        response.writeHead(200, {
+          "Content-Type": stored.contentType || "image/jpeg",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*"
+        });
+        response.end(stored.bytes);
+        return;
+      }
+
       if (!isAuthorized(request, settings.apiKey)) {
         sendJson(response, 401, { error: "Unauthorized" });
         return;
@@ -312,65 +332,58 @@ class LocalApiServer {
         return;
       }
 
-      if (request.method === "POST" && requestUrl.pathname === "/api/generate-image") {
-        const requestId = `gemini-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
-        const body = (await readGenerateRequest(request, requestId)) as unknown as GenerateImageRequestBody;
-        const input = normalizeImageGenerateInput(body, { maxReferenceImages: MAX_REFERENCE_IMAGES });
-        if (!input.ok) {
-          sendJson(response, 400, { error: input.error });
+      // OpenAI 兼容图片生成接口：POST /v1/images/generations
+      if (request.method === "POST" && requestUrl.pathname === "/v1/images/generations") {
+        const body = await readJsonBody<Record<string, unknown>>(request);
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!prompt) {
+          sendOpenAiError(response, 400, "prompt is required", "invalid_request_error");
           return;
         }
 
-        const referenceImagePath = await prepareReferenceImage(body, requestId);
-        const referenceImagePaths = input.value.referenceImagePaths.length
-          ? input.value.referenceImagePaths
-          : (referenceImagePath ? [referenceImagePath] : []);
+        const n = body.n === undefined ? 1 : Number(body.n);
+        if (!Number.isInteger(n) || n < 1) {
+          sendOpenAiError(response, 400, "n must be a positive integer", "invalid_request_error");
+          return;
+        }
+        if (n > 1) {
+          sendOpenAiError(response, 400, "n > 1 is not supported (single image per request)", "invalid_request_error");
+          return;
+        }
 
-        const account = settings.executorEnabled
-          ? this.database.reserveAvailableImageAccount()
-          : this.database.findAvailableImageAccount();
+        const responseFormat = body.response_format === "b64_json" ? "b64_json" : "url";
+        const sizeResult = sizeToImageAspectRatio(typeof body.size === "string" ? body.size : "");
+        if (!sizeResult.ok) {
+          sendOpenAiError(response, 400, sizeResult.error, "invalid_request_error");
+          return;
+        }
+
+        if (!settings.executorEnabled) {
+          sendOpenAiError(response, 503, "后台自动执行未开启", "server_error");
+          return;
+        }
+
+        const account = this.database.reserveAvailableImageAccount();
         if (!account) {
-          const failed = this.database.createImageRequest({
-            requestId,
-            source: input.value.source,
-            model: input.value.model,
-            status: "failed",
-            message: "没有可用的 Gemini 账号，或剩余额度不足",
-            prompt: input.value.prompt,
-            referenceImagePaths,
-            callbackUrl: input.value.callbackUrl,
-            aspectRatio: input.value.aspectRatio
-          });
-          this.database.appendOperationLog({
-            requestId,
-            action: "分配 Gemini 账号",
-            status: "failed",
-            message: failed.message
-          });
-          notifyDataChanged();
-          void postImageCallback(failed);
-          sendJson(response, 409, toPublicImageRequest(failed));
+          sendOpenAiError(response, 503, "没有可用的 Gemini 账号，或剩余额度不足", "server_error");
           return;
         }
 
+        const requestId = `gemini-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
         this.database.deductImageQuota(account.id);
         const created = this.database.createImageRequest({
           requestId,
-          source: input.value.source,
-          model: input.value.model,
+          source: "openai-images",
+          model: "gemini_image",
           accountId: account.id,
           status: "accepted",
-          message: settings.executorEnabled
-            ? `已接收，已预扣 ${settings.imageCost} 额度，已进入图片执行队列`
-            : `已接收，已预扣 ${settings.imageCost} 额度，自动执行已关闭`,
-          prompt: input.value.prompt,
-          referenceImagePaths,
-          callbackUrl: input.value.callbackUrl,
-          aspectRatio: input.value.aspectRatio
+          message: "已接收，进入图片执行队列",
+          prompt,
+          referenceImagePaths: [],
+          callbackUrl: null,
+          aspectRatio: sizeResult.aspectRatio
         });
-        if (settings.executorEnabled) {
-          this.imageRequestExecutor.enqueue(requestId);
-        }
+        this.imageRequestExecutor.enqueue(requestId);
         this.database.appendOperationLog({
           requestId,
           accountId: account.id,
@@ -379,20 +392,42 @@ class LocalApiServer {
           message: created.message
         });
         notifyDataChanged();
-        void postImageCallback(created);
-        sendJson(response, 202, toPublicImageRequest(created));
-        return;
-      }
 
-      const imageRequestMatch = requestUrl.pathname.match(/^\/api\/image-requests\/([^/]+)$/);
-      if (request.method === "GET" && imageRequestMatch) {
-        const requestId = decodeURIComponent(imageRequestMatch[1]);
-        const imageRequest = this.database.getImageRequest(requestId);
-        if (!imageRequest) {
-          sendJson(response, 404, { error: "image request not found" });
+        let finished: ImageRequest;
+        try {
+          finished = await waitForImageCompletion(
+            this.database,
+            requestId,
+            Math.max(60, settings.generationTimeoutSeconds) * 1000
+          );
+        } catch (error) {
+          sendOpenAiError(response, 500, errorMessageOf(error), "server_error");
           return;
         }
-        sendJson(response, 200, toPublicImageRequest(imageRequest));
+
+        if (finished.status !== "success") {
+          sendOpenAiError(response, 500, finished.message || "图片生成失败", "server_error");
+          return;
+        }
+
+        const data: Array<{ url?: string; b64_json?: string }> = [];
+        for (const rel of finished.outputImagePaths) {
+          const id = rel.split("/").filter(Boolean).pop() || rel;
+          const stored = getImage(id);
+          if (!stored) continue;
+          if (responseFormat === "b64_json") {
+            data.push({ b64_json: stored.bytes.toString("base64") });
+          } else {
+            data.push({ url: `http://127.0.0.1:${settings.apiPort}${rel}` });
+          }
+        }
+
+        if (!data.length) {
+          sendOpenAiError(response, 500, "图片结果缺失", "server_error");
+          return;
+        }
+
+        sendJson(response, 200, { created: Math.floor(Date.now() / 1000), data });
         return;
       }
 
@@ -529,16 +564,33 @@ async function detectLoginStatus(accountId: number) {
   const account = db.getAccount(accountId);
   if (!account) throw new Error("Account not found");
 
+  const activeRequest =
+    db.listApiRequests(1000).some((request) =>
+      request.accountId === accountId && (request.status === "accepted" || request.status === "running")
+    ) ||
+    db.listImageRequests(1000).some((request) =>
+      request.accountId === accountId && (request.status === "accepted" || request.status === "running")
+    );
+
+  if (account.appType === "gemini") {
+    // 账号正在执行图片任务时跳过登录检测：检测会新开标签页读 Cookie，会打断生成中的页面。
+    if (activeRequest) {
+      return db.updateAccount({ id: accountId, currentStatus: "busy" });
+    }
+    const hasSessionCookie = await chromePool.detectLogin(account);
+    return db.updateAccount({
+      id: accountId,
+      loginStatus: hasSessionCookie ? "logged_in" : "logged_out",
+      currentStatus: hasSessionCookie ? "idle" : "login_required"
+    });
+  }
+
   const accountSession = session.fromPartition(account.partition);
   const cookies = await accountSession.cookies.get({ url: authUrlForAppType(account.appType) });
 
   // 真正登录后才会写入的会话标识 cookie（未登录状态不含这些）。
-  // 豆包/Dola 共用字节跳动的 passport 体系；Gemini 走 Google 账号体系。
+  // 豆包/Dola 共用字节跳动的 passport 体系。
   const hasSessionCookie = hasLoginSessionCookies(account.appType, cookies.map((c) => c.name));
-
-  const activeRequest = db.listApiRequests(1000).some((request) =>
-    request.accountId === accountId && (request.status === "accepted" || request.status === "running")
-  );
 
   return db.updateAccount({
     id: accountId,
@@ -562,6 +614,15 @@ async function detectAllLoginStatuses() {
 async function clearAccountSession(accountId: number) {
   const account = db.getAccount(accountId);
   if (!account) throw new Error("Account not found");
+
+  if (account.appType === "gemini") {
+    await chromePool.resetAccount(account);
+    return db.updateAccount({
+      id: accountId,
+      loginStatus: "logged_out",
+      currentStatus: "login_required"
+    });
+  }
 
   const accountSession = session.fromPartition(account.partition);
   await accountSession.clearStorageData();
@@ -645,10 +706,75 @@ function parseExportedCookies(raw: string): ExportedCookie[] {
     .map(normalizeCookieKeys);
 }
 
+/** 把导出的 Cookie（EditThisCookie 格式）转成 CDP Network.Cookie。 */
+function toNetworkCookie(entry: ExportedCookie): NetworkCookie | null {
+  const name = typeof entry.name === "string" ? entry.name : "";
+  const value = typeof entry.value === "string" ? entry.value : "";
+  const domain = typeof entry.domain === "string" ? entry.domain : "";
+  if (!name || !value || !domain) return null;
+
+  const rawExpiry = typeof entry.expirationDate === "number" ? entry.expirationDate : null;
+  const expires = rawExpiry !== null && entry.session !== true
+    ? (rawExpiry > 1e12 ? Math.round(rawExpiry / 1000) : Math.round(rawExpiry))
+    : undefined;
+
+  const sameSiteMap: Record<string, "Strict" | "Lax" | "None"> = {
+    no_restriction: "None",
+    none: "None",
+    lax: "Lax",
+    strict: "Strict"
+  };
+  const rawSameSite = String(entry.sameSite ?? "").toLowerCase();
+
+  const cookie: NetworkCookie = {
+    name,
+    value,
+    domain,
+    path: typeof entry.path === "string" && entry.path ? entry.path : "/",
+    secure: entry.secure === true,
+    httpOnly: entry.httpOnly === true
+  };
+  if (expires !== undefined) cookie.expires = expires;
+  if (entry.session === true) cookie.session = true;
+  if (sameSiteMap[rawSameSite]) cookie.sameSite = sameSiteMap[rawSameSite];
+  return cookie;
+}
+
+/** Gemini 账号：把 Cookie 写入真实浏览器的隔离上下文，并快照持久化。 */
+async function importGeminiCookies(account: Account, raw: string): Promise<CookieImportResult> {
+  const entries = parseExportedCookies(raw);
+  if (entries.length === 0) throw new Error("没有解析到任何 Cookie");
+
+  const cookies = entries
+    .map(toNetworkCookie)
+    .filter((cookie): cookie is NetworkCookie => cookie !== null);
+
+  if (cookies.length === 0) {
+    throw new Error("Cookie 全部写入失败，请确认导出的 JSON 里每条都有非空的 name、value、domain");
+  }
+
+  await chromePool.setContextCookies(account, cookies);
+  const loggedIn = await chromePool.detectLogin(account);
+
+  return {
+    imported: cookies.length,
+    failed: entries.length - cookies.length,
+    domains: [...new Set(cookies.map((cookie) => cookie.domain))].sort(),
+    loginStatus: loggedIn ? "logged_in" : "logged_out",
+    sessionCookieNames: [...new Set(
+      cookies.filter((cookie) => /^(?:SID|__Secure-[13]PSID)$/i.test(cookie.name)).map((cookie) => cookie.name)
+    )].sort()
+  };
+}
+
 /** 把导入的 Cookie 写入该账号的隔离分区，并重新检测登录状态。 */
 async function importAccountCookies(accountId: number, raw: string): Promise<CookieImportResult> {
   const account = db.getAccount(accountId);
   if (!account) throw new Error("Account not found");
+
+  if (account.appType === "gemini") {
+    return importGeminiCookies(account, raw);
+  }
 
   const entries = parseExportedCookies(raw);
   if (entries.length === 0) throw new Error("没有解析到任何 Cookie");
@@ -781,6 +907,15 @@ function registerIpc() {
     await shell.openExternal(url);
     const siteLabel = appTypeLabel(account.appType);
     recordOperation(null, id, `系统浏览器登录${siteLabel}`, "success", `已在系统浏览器打开 ${url}`);
+    return url;
+  });
+  // Gemini：在该账号的真实浏览器隔离上下文里打开登录页（Chrome 可直接登录，无需导出 Cookie）。
+  ipcMain.handle("accounts:open-pool-login", async (_event, id: number) => {
+    const account = db.getAccount(id);
+    if (!account) throw new Error("Account not found");
+    const url = chatUrlForAppType(db.getSettings(), account.appType);
+    await chromePool.openDetachedTab(account, url);
+    recordOperation(null, id, "打开 Gemini 登录页", "success", `已在真实浏览器打开 ${url}`);
     return url;
   });
   ipcMain.handle("accounts:import-cookies", async (_event, id: number, raw: string) => {
@@ -1094,21 +1229,58 @@ function sendJson(response: ServerResponse, statusCode: number, payload: unknown
   response.end(JSON.stringify(payload, null, 2));
 }
 
+/** OpenAI 风格错误响应。 */
+function sendOpenAiError(response: ServerResponse, statusCode: number, message: string, type: string) {
+  sendJson(response, statusCode, {
+    error: { message, type, param: null, code: null }
+  });
+}
+
+type SizeResult =
+  | { ok: true; aspectRatio: ImageAspectRatio | null }
+  | { ok: false; error: string };
+
+/** 把 OpenAI 的 size（如 1024x1024）映射为 Gemini 画面比例。 */
+function sizeToImageAspectRatio(size: string): SizeResult {
+  if (!size) return { ok: true, aspectRatio: null };
+  const match = size.toLowerCase().match(/^(\d+)x(\d+)$/);
+  if (!match) return { ok: false, error: "size must be in WxH format, e.g. 1024x1024" };
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (width <= 0 || height <= 0) return { ok: false, error: "invalid size" };
+
+  let aspectRatio: ImageAspectRatio;
+  if (width === height) aspectRatio = "1:1";
+  else if (width > height) aspectRatio = "16:9";
+  else aspectRatio = "9:16";
+  return { ok: true, aspectRatio };
+}
+
+/** 轮询图片任务直到结束；超时抛错。 */
+async function waitForImageCompletion(database: AppDatabase, requestId: string, timeoutMs: number): Promise<ImageRequest> {
+  const start = Date.now();
+  for (;;) {
+    const req = database.getImageRequest(requestId);
+    if (req && (req.status === "success" || req.status === "failed" || req.status === "stopped")) {
+      return req;
+    }
+    if (Date.now() - start >= timeoutMs) {
+      throw new Error("图片生成超时");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+function errorMessageOf(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 async function postCallback(payload: ApiRequest) {
   if (!payload.callbackUrl) return;
   await fetch(payload.callbackUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(toPublicApiRequest(payload))
-  }).catch(() => undefined);
-}
-
-async function postImageCallback(payload: ImageRequest) {
-  if (!payload.callbackUrl) return;
-  await fetch(payload.callbackUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(toPublicImageRequest(payload))
   }).catch(() => undefined);
 }
 
@@ -1130,8 +1302,14 @@ if (!hasSingleInstanceLock) {
     log.initialize();
     db = new AppDatabase();
     applyProxyToGeminiSessions();
+    chromePool = new ChromePool();
+    try {
+      await chromePool.init(db.getSettings());
+    } catch (error) {
+      log.error("真实浏览器初始化失败，Gemini 图片任务将不可用:", error);
+    }
     executor = new DoubaoExecutor(db, notifyDataChanged);
-    imageExecutor = new GeminiImageExecutor(db, notifyDataChanged);
+    imageExecutor = new GeminiImageExecutor(db, notifyDataChanged, chromePool);
     apiServer = new LocalApiServer(db, executor, imageExecutor);
     registerIpc();
     await apiServer.applySettings(db.getSettings());
@@ -1176,6 +1354,7 @@ if (!hasSingleInstanceLock) {
 app.on("before-quit", async () => {
   executor?.stopStuckTaskWatcher();
   imageExecutor?.stopStuckTaskWatcher();
+  await chromePool?.shutdown();
   await apiServer?.stop();
 });
 

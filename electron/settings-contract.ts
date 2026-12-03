@@ -23,7 +23,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   geminiChatUrl: "https://gemini.google.com/app",
   geminiProxyUrl: "",
   imageCost: 1,
-  imageOutputDir: "",
   defaultModel: "seedance_2_0_mini",
   dailyQuotaLimit: 10,
   miniCost: 2,
@@ -90,7 +89,6 @@ export function normalizeSettings(raw: Record<string, unknown>): AppSettings {
     geminiChatUrl: asText(raw.geminiChatUrl, DEFAULT_SETTINGS.geminiChatUrl),
     geminiProxyUrl: typeof raw.geminiProxyUrl === "string" ? raw.geminiProxyUrl.trim() : DEFAULT_SETTINGS.geminiProxyUrl,
     imageCost: clampNumber(raw.imageCost, COST_RANGE.min, COST_RANGE.max, DEFAULT_SETTINGS.imageCost),
-    imageOutputDir: typeof raw.imageOutputDir === "string" ? raw.imageOutputDir : DEFAULT_SETTINGS.imageOutputDir,
     defaultModel: VALID_MODELS.includes(raw.defaultModel as DoubaoModel)
       ? (raw.defaultModel as DoubaoModel)
       : DEFAULT_SETTINGS.defaultModel,

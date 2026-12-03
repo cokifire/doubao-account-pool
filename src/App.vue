@@ -75,7 +75,6 @@ const settingsForm = reactive<AppSettings>({
   geminiChatUrl: "https://gemini.google.com/app",
   geminiProxyUrl: "",
   imageCost: 1,
-  imageOutputDir: "",
   defaultModel: "seedance_2_0_mini",
   dailyQuotaLimit: 10,
   miniCost: 2,
@@ -298,6 +297,20 @@ async function autoCheckAccountStatuses() {
   }
 }
 
+/** 每天北京时间 0 点检测一次账号状态；错过当天 0 点则在程序启动时补一次（见 onMounted）。 */
+function scheduleDailyStatusCheck() {
+  const MS_PER_DAY = 24 * 60 * 60 * 1000;
+  const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+  const beijingNow = Date.now() + BEIJING_OFFSET_MS;
+  const nextBeijingMidnight = (Math.floor(beijingNow / MS_PER_DAY) + 1) * MS_PER_DAY;
+  const delay = nextBeijingMidnight - beijingNow;
+  statusCheckTimer = window.setTimeout(() => {
+    void autoCheckAccountStatuses()
+      .catch((error) => console.error("每日自动检测账号状态失败", error))
+      .finally(() => scheduleDailyStatusCheck());
+  }, delay);
+}
+
 async function addAccountAndOpen(appType: AccountAppType) {
   addAccountMenuOpen.value = false;
   const account = await window.doubaoManager.accounts.create({ appType });
@@ -336,6 +349,17 @@ async function relogin(account: Account) {
 async function loginInSystemBrowser(account: Account) {
   await window.doubaoManager.accounts.openExternalLogin(account.id);
   openCookieImport(account);
+}
+
+// Gemini：在真实浏览器的隔离上下文里直接登录，之后回到列表点「检测」即可快照登录态。
+async function loginInPoolBrowser(account: Account) {
+  try {
+    await window.doubaoManager.accounts.openPoolLogin(account.id);
+    await detectAccount(account);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    window.alert(`打开真实浏览器登录失败：${message}`);
+  }
 }
 
 function openCookieImport(account: Account) {
@@ -663,16 +687,14 @@ onMounted(async () => {
   refreshTimer = window.setInterval(() => {
     void refresh().catch((error) => console.error("自动刷新接口状态失败", error));
   }, 3000);
-  statusCheckTimer = window.setInterval(() => {
-    void autoCheckAccountStatuses().catch((error) => console.error("自动检测账号状态失败", error));
-  }, 300000);
+  scheduleDailyStatusCheck();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("click", closeMenus);
   removeDataChangedListener?.();
   if (refreshTimer !== null) window.clearInterval(refreshTimer);
-  if (statusCheckTimer !== null) window.clearInterval(statusCheckTimer);
+  if (statusCheckTimer !== null) window.clearTimeout(statusCheckTimer);
 });
 </script>
 
@@ -861,6 +883,7 @@ onBeforeUnmount(() => {
                       <button type="button" @click="openAccountMenuId = null; openAccountSettings(account)">账号设置</button>
                       <button type="button" @click="openAccountMenuId = null; resetQuota(account)">重置今日额度</button>
                       <button type="button" @click="openAccountMenuId = null; loginInSystemBrowser(account)">系统浏览器登录</button>
+                      <button v-if="account.appType === 'gemini'" type="button" @click="openAccountMenuId = null; loginInPoolBrowser(account)">真实浏览器登录</button>
                       <button type="button" @click="openAccountMenuId = null; openCookieImport(account)">导入 Cookie</button>
                       <button type="button" @click="openAccountMenuId = null; relogin(account)">清空登录状态</button>
                       <span class="menu-separator"></span>
@@ -975,10 +998,6 @@ onBeforeUnmount(() => {
           <label>
             <span>图片单次消耗额度</span>
             <input v-model.number="settingsForm.imageCost" type="number" min="1" />
-          </label>
-          <label>
-            <span>图片输出目录</span>
-            <input v-model="settingsForm.imageOutputDir" placeholder="留空则保存到数据目录 generated-images" />
           </label>
           <label>
             <span>生成超时秒数</span>
@@ -1117,7 +1136,7 @@ onBeforeUnmount(() => {
       <div class="section-title">
         <div>
           <h2>图片日志</h2>
-          <p>最近 100 条 Gemini 图片请求，结果仅返回本地文件路径。</p>
+          <p>最近 100 条 Gemini 图片请求，结果返回可访问的图片 URL。</p>
         </div>
         <div class="toolbar">
           <button class="button" @click="refresh">刷新</button>

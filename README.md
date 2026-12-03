@@ -17,7 +17,7 @@
 - 可观测界面：提供账号概览、剩余额度、Mini/Fast 预计产能、搜索筛选和接口日志详情。
 - 行动日志：逐步记录账号、任务、分享地址、去水印和错误信息，默认保留 3 天并自动清理。
 - 结果恢复与诊断：支持从账号最近对话恢复已生成视频，日志显示分享复制、去水印重试和耗时信息。
-- Gemini 图片生成：新增 Gemini 账号类型，需走全局代理，通过 `POST /api/generate-image` 生成图片并只返回本地文件路径。
+- Gemini 图片生成：新增 Gemini 账号类型，需走全局代理，通过 OpenAI 兼容接口 `POST /v1/images/generations` 生成图片并返回图片 URL。
 - 跨平台安装包：提供 macOS Apple Silicon DMG 和 Windows x64 EXE。
 
 ## 下载与安装
