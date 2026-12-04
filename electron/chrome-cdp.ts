@@ -275,15 +275,15 @@ export class PageSession {
     await this.connection.send("Page.navigate", { url });
   }
 
-  /** 等待页面加载完成（readyState complete 或至少 interactive）。 */
-  async waitForLoad(timeoutMs = 30000): Promise<void> {
+  /** 等待 document 完整加载；interactive 时 SPA 可能仍在 hydration，不能作为可交互就绪信号。 */
+  async waitForLoad(timeoutMs = 45000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const state = await this.evaluate<string>(
         `document.readyState`,
         { awaitPromise: false }
       ).catch(() => "loading");
-      if (state === "complete" || state === "interactive") return;
+      if (state === "complete") return;
       if (Date.now() >= deadline) throw new Error("页面加载超时");
       await sleep(300);
     }

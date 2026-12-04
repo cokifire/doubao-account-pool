@@ -22,7 +22,10 @@ import type { Account, ApiRequestStatus, AppSettings, ImageRequest } from "./typ
 
 type DataChangedCallback = () => void;
 
-const COMPOSER_WAIT_MS = 12000;
+const PAGE_LOAD_TIMEOUT_MS = 45000;
+const SESSION_WAIT_MS = 45000;
+const COMPOSER_WAIT_MS = 20000;
+const SUBMIT_CONFIRM_TIMEOUT_MS = 20000;
 const CALLBACK_TIMEOUT_MS = 5000;
 
 class GeminiPageFailureError extends Error {
@@ -151,10 +154,10 @@ export class GeminiImageExecutor {
       const entryUrl = chatUrlForAppType(settings, account.appType);
       page = await this.chromePool.openPage(account, entryUrl);
       this.activePages.set(requestId, page);
-      await page.waitForLoad();
+      await page.waitForLoad(PAGE_LOAD_TIMEOUT_MS);
 
-      // 页面骨架（输入框或登录入口）出现后再判定，避免慢代理下页面还没渲染完就误判。
-      const sessionState = await waitForGeminiSession(page, 15000);
+      // 必须等 SPA 完整渲染出可交互输入框和页面控件，不能仅凭 interactive 状态的空 textarea 判定就绪。
+      const sessionState = await waitForGeminiSession(page, SESSION_WAIT_MS);
       if (sessionState === "logged_out") {
         this.database.updateAccount({
           id: account.id,
@@ -163,6 +166,10 @@ export class GeminiImageExecutor {
         });
         keepWindowOpen = true;
         throw new Error("Gemini 账号未登录，已打开登录标签页，请在真实浏览器登录后重试");
+      }
+      if (sessionState === "unknown") {
+        const state = await describeComposerState(page);
+        throw new Error(`Gemini 页面未在 ${SESSION_WAIT_MS / 1000} 秒内渲染就绪。${state}`);
       }
 
       await this.updateProgress(requestId, "running", "正在定位 Gemini 输入框");
@@ -184,20 +191,25 @@ export class GeminiImageExecutor {
 
       await this.updateProgress(requestId, "running", "正在提交 Gemini 图片生成");
 
-      // 提交 + 确认，最多尝试 3 次（回车/点按钮可能因渲染时序偶发未生效）。
+      // 每次只执行一个提交动作，并轮询确认；页面加载/切换期间不重复提交。
       let sent = false;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      let lastSubmissionState: Awaited<ReturnType<typeof waitForSubmission>> = "pending";
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         await submitPrompt(page);
-        await wait(1200);
-        if (await promptSubmitted(page)) {
+        lastSubmissionState = await waitForSubmission(page, request.prompt, SUBMIT_CONFIRM_TIMEOUT_MS);
+        if (lastSubmissionState === "submitted") {
           sent = true;
           break;
         }
+        if (lastSubmissionState === "pending") break;
       }
 
       if (!sent) {
         const state = await describeComposerState(page);
-        throw new GeminiPageFailureError(`提交后未检测到提示词已发送。${state}`, "submission_failed");
+        const reason = lastSubmissionState === "pending"
+          ? "提交后页面持续加载，未继续重复提交"
+          : "提示词仍停留在输入框";
+        throw new GeminiPageFailureError(`提交后未检测到提示词已发送（${reason}）。${state}`, "submission_failed");
       }
       submitted = true;
 
@@ -275,39 +287,88 @@ export class GeminiImageExecutor {
 
 // —— 页面交互 ——
 
-/**
- * 等待 Gemini 页面骨架就绪并判定会话状态。
- * 未登录时页面同样有输入框，所以每轮先判登录入口，再判输入框是否可用。
- */
-async function waitForGeminiSession(page: PageSession, timeoutMs: number): Promise<"ready" | "logged_out" | "unknown"> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await looksLoggedOut(page)) return "logged_out";
-    if (await findComposerPoint(page)) return "ready";
-    if (Date.now() >= deadline) return "unknown";
-    await wait(700);
-  }
+interface GeminiComposerState {
+  tag: string;
+  text: string;
+  interactive: boolean;
+  disabled: boolean;
+  readOnly: boolean;
 }
 
-async function looksLoggedOut(page: PageSession) {
-  return runPageScript<boolean>(page, `
-    (() => {
-      // 未登录时 Gemini 侧边栏会显示「登录/登入」入口和「登录即可保存活动记录」之类的提示，
-      // 且语种随账号环境变化（简体/繁体/英文），这里把三种写法都覆盖。
-      const text = (document.body?.innerText || "").replace(/\\s+/g, " ");
-      if (/Sign in to Gemini|请先登录|请先登入|登录 Gemini|登入 Gemini/.test(text)) return true;
-      if (/(登录|登入|登錄)即可(保存|体验)/.test(text)) return true;
+interface GeminiPageState {
+  readyState: string;
+  bodyText: string;
+  mainText: string;
+  hasShellControls: boolean;
+  loggedOut: boolean;
+  generationStarted: boolean;
+  composer: GeminiComposerState | null;
+  controls: string[];
+}
 
-      // 兜底：可见的「登录/登入/Sign in」按钮。已登录时该位置是账号头像。
-      const controls = Array.from(document.querySelectorAll("gem-button, button, a"));
-      return controls.some((el) => {
+/** 一次采样页面加载、登录、输入框与生成状态，避免多个脚本之间页面发生变化。 */
+async function readGeminiPageState(page: PageSession): Promise<GeminiPageState> {
+  return runPageScript<GeminiPageState>(page, `
+    (() => {
+      const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+      const visible = (el) => {
         const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return false;
-        const label = (el.textContent || "").trim();
-        return /^(登录|登入|登錄|Sign in)$/i.test(label);
+        const style = getComputedStyle(el);
+        return rect.width > 8 && rect.height > 8 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const bodyText = normalize(document.body?.innerText || '');
+      const mainText = normalize(document.querySelector('chat-window')?.innerText || bodyText);
+      const controlNodes = Array.from(document.querySelectorAll('button, [role="button"], gem-button, gem-icon-button')).filter(visible);
+      const controls = controlNodes.slice(-20).map((el) => {
+        const label = normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title'));
+        const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+        return el.tagName.toLowerCase() + '=' + (label || '(无文本)') + (disabled ? '[禁用]' : '');
       });
+      const loggedOut = /Sign in to Gemini|请先登录|请先登入|登录 Gemini|登入 Gemini|(?:登录|登入|登錄)即可(?:保存|体验)/.test(bodyText)
+        || controlNodes.some((el) => /^(?:登录|登入|登錄|Sign in)$/i.test(normalize(el.textContent)));
+      const editors = Array.from(document.querySelectorAll(${JSON.stringify(GEMINI_COMPOSER_SELECTOR)})).filter(visible);
+      const editable = editors.find((el) => el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox')
+        || editors[0];
+      const composer = editable ? {
+        tag: editable.tagName.toLowerCase(),
+        text: normalize(editable.value ?? editable.innerText ?? editable.textContent),
+        interactive: Boolean(editable.isContentEditable || editable.tagName === 'TEXTAREA' || editable.getAttribute('role') === 'textbox')
+          && !editable.disabled && !editable.readOnly && editable.getAttribute('aria-disabled') !== 'true',
+        disabled: Boolean(editable.disabled || editable.getAttribute('aria-disabled') === 'true'),
+        readOnly: Boolean(editable.readOnly)
+      } : null;
+      const generationStarted = /Creating your image|正在建立(?:你的)?圖片|正在生成图片|Gemini 正在(?:輸入|输入)|Gemini is thinking|停止回覆|Stop response/i.test(mainText);
+      return {
+        readyState: document.readyState,
+        bodyText: bodyText.slice(-1200),
+        mainText: mainText.slice(-1200),
+        hasShellControls: controls.length >= 2 && bodyText.length > 0,
+        loggedOut,
+        generationStarted,
+        composer,
+        controls
+      };
     })()
   `);
+}
+
+/** 等待 Gemini 完整渲染并判定会话状态；未登录页面也可能有输入框，不能只看输入框。 */
+async function waitForGeminiSession(page: PageSession, timeoutMs: number): Promise<"ready" | "logged_out" | "unknown"> {
+  const deadline = Date.now() + timeoutMs;
+  let stableSamples = 0;
+  for (;;) {
+    const state = await readGeminiPageState(page);
+    const shellReady = state.readyState === "complete" && state.hasShellControls;
+    if (shellReady && state.loggedOut) return "logged_out";
+    if (shellReady && state.composer?.interactive) {
+      stableSamples += 1;
+      if (stableSamples >= 2) return "ready";
+    } else {
+      stableSamples = 0;
+    }
+    if (Date.now() >= deadline) return "unknown";
+    await wait(500);
+  }
 }
 
 async function collectPageImageUrls(page: PageSession) {
@@ -574,26 +635,32 @@ async function describePageControls(page: PageSession): Promise<string> {
 async function fillPrompt(page: PageSession, prompt: string) {
   const typedPrompt = prompt.replace(/\s*\n+\s*/g, "，").trim();
   const target = await waitForComposerTarget(page);
-  if (!target) throw new Error("没有找到 Gemini 提示词输入框");
+  if (!target) throw new Error("没有找到可交互的 Gemini 提示词输入框");
 
   await sendMouseClick(page, target.x, target.y);
-  await focusComposer(page);
+  if (!(await focusComposer(page))) throw new Error("Gemini 提示词输入框无法获得焦点");
   await sendKeyboard(page, "A", ["control"], 100);
   await sendKeyboard(page, "Backspace", undefined, 100);
   await page.insertText(typedPrompt);
-  await wait(900);
+
+  // insertText 后输入法/框架可能异步更新 value，必须回读确认提示词真正落入输入框。
+  if (!(await waitForPromptText(page, typedPrompt, 10000))) {
+    const state = await describeComposerState(page);
+    throw new Error(`提示词写入输入框后未回读到预期内容。${state}`);
+  }
 }
 
 async function submitPrompt(page: PageSession) {
-  // 1. 回车提交（composer 此时仍聚焦，Gemini 中 Enter=发送）。
-  await cdpKeyEnter(page);
-  await wait(800);
-
-  // 2. 再点发送按钮兜底（若回车未生效）。
-  const point = await findSendButtonPoint(page);
+  // 优先点击已渲染且可用的发送按钮；按钮尚未出现时先等待，避免 Enter 在页面半成品状态误提交。
+  const point = await waitForSendButtonPoint(page, 10000);
   if (point) {
     await cdpMouseClick(page, point.x, point.y);
+    return;
   }
+
+  // 按钮始终未出现时，确认输入框仍可交互，再用 Enter 兜底。
+  if (!(await focusComposer(page))) throw new Error("提交时 Gemini 提示词输入框不可用");
+  await cdpKeyEnter(page);
 }
 
 /** 按文本定位发送按钮（傳送/发送/發送/送出/send），返回中心坐标。 */
@@ -619,57 +686,79 @@ async function findSendButtonPoint(page: PageSession): Promise<{ x: number; y: n
   `);
 }
 
-async function promptSubmitted(page: PageSession) {
-  return runPageScript<boolean>(page, `
-    (() => {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 8 && rect.height > 8 && style.visibility !== 'hidden' && style.display !== 'none';
-      };
-      const editors = Array.from(document.querySelectorAll(${JSON.stringify(GEMINI_COMPOSER_SELECTOR)}));
-      const visibleEditors = editors.filter(visible);
-      const editable = visibleEditors.find((el) => el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox')
-        || visibleEditors[0];
-      if (!editable) return true;
-      const text = (editable.value ?? editable.innerText ?? editable.textContent ?? '').trim();
-      return text.length === 0;
-    })()
-  `);
+/** 等待发送按钮出现并可用；Gemini 会在提示词写入后异步启用它。 */
+async function waitForSendButtonPoint(page: PageSession, timeoutMs: number): Promise<{ x: number; y: number } | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const point = await findSendButtonPoint(page);
+    if (point) return point;
+    if (Date.now() >= deadline) return null;
+    await wait(300);
+  }
 }
 
-/** 提交失败时 dump 输入框内容与页面上可见的按钮（重点看发送按钮）。 */
-async function describeComposerState(page: PageSession): Promise<string> {
-  return runPageScript<string>(page, `
-    (() => {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 4 && rect.height > 4 && style.visibility !== 'hidden' && style.display !== 'none';
-      };
-      const editors = Array.from(document.querySelectorAll('textarea, [contenteditable], [role="textbox"], input[type="text"]'));
-      const editorText = editors.map((el) => {
-        const t = (el.value ?? el.innerText ?? el.textContent ?? '').trim();
-        return el.tagName.toLowerCase() + '=' + (t ? t.slice(0, 40) : '(空)');
-      }).join(' ; ') || '(无输入框)';
+/** 回读输入框，确认提示词已完整写入。 */
+async function waitForPromptText(page: PageSession, prompt: string, timeoutMs: number): Promise<boolean> {
+  const expected = prompt.replace(/\s+/g, " ").trim();
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = await readGeminiPageState(page);
+    if (state.composer && state.composer.text.includes(expected)) return true;
+    if (Date.now() >= deadline) return false;
+    await wait(300);
+  }
+}
 
-      const buttons = Array.from(document.querySelectorAll('button, [role="button"], gem-button, gem-icon-button')).filter(visible)
-        .map((el) => {
-          const t = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')]
-            .filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
-          const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
-          return el.tagName.toLowerCase() + '=' + (t ? t.slice(0, 20) : '(无文本)') + (disabled ? '[禁用]' : '');
-        });
-      return '输入框: ' + editorText + ' || 按钮: ' + buttons.join(' | ');
-    })()
-  `);
+/**
+ * 提交后确认状态：
+ * - submitted：输入框已清空，或页面已进入输入/生成状态；
+ * - pending：页面仍在加载/切换，不能再次提交；
+ * - not_submitted：页面稳定后提示词仍在输入框，可安全重试一次。
+ */
+async function waitForSubmission(
+  page: PageSession,
+  prompt: string,
+  timeoutMs: number
+): Promise<"submitted" | "pending" | "not_submitted"> {
+  const expected = prompt.replace(/\s+/g, " ").trim();
+  const deadline = Date.now() + timeoutMs;
+  const notBefore = Date.now() + 5000;
+  let stablePromptSamples = 0;
+
+  for (;;) {
+    const state = await readGeminiPageState(page);
+    const shellReady = state.readyState === "complete" && state.hasShellControls;
+
+    if (shellReady && state.generationStarted) return "submitted";
+    if (shellReady && state.composer && !state.composer.text) return "submitted";
+    if (shellReady && state.composer && !state.composer.text.includes(expected)) return "submitted";
+
+    if (shellReady && state.composer && state.composer.text.includes(expected)) {
+      stablePromptSamples += 1;
+      if (stablePromptSamples >= 3 && Date.now() >= notBefore) return "not_submitted";
+    } else {
+      stablePromptSamples = 0;
+    }
+
+    if (Date.now() >= deadline) return "pending";
+    await wait(500);
+  }
+}
+
+/** 失败时 dump 页面加载状态、输入框与可见控件，区分“未加载”与“未提交”。 */
+async function describeComposerState(page: PageSession): Promise<string> {
+  const state = await readGeminiPageState(page);
+  const editor = state.composer
+    ? `${state.composer.tag}=${state.composer.text ? state.composer.text.slice(0, 60) : "(空)"}${state.composer.interactive ? "" : "[不可编辑]"}`
+    : "(无可见输入框)";
+  return `readyState=${state.readyState} || 输入框: ${editor} || 控件: ${state.controls.join(" | ") || "(无)"} || 页面文本: ${state.mainText.slice(-120) || "(空)"}`;
 }
 
 async function waitForComposerTarget(page: PageSession): Promise<{ x: number; y: number } | null> {
   try {
     await waitForReadiness({
       stage: "gemini_composer",
-      stableSamples: 1,
+      stableSamples: 2,
       timeoutMs: COMPOSER_WAIT_MS,
       probe: async () => Boolean(await findComposerPoint(page))
     });
@@ -689,8 +778,10 @@ async function findComposerPoint(page: PageSession): Promise<{ x: number; y: num
         return rect.width > 8 && rect.height > 8 && style.visibility !== 'hidden' && style.display !== 'none';
       };
       const visibleEditors = editors.filter(visible);
-      const target = visibleEditors.find((el) => el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox')
-        || visibleEditors[0];
+      const target = visibleEditors.find((el) => {
+        const editable = el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox';
+        return editable && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true';
+      });
       if (!target) return null;
       const rect = target.getBoundingClientRect();
       return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
@@ -698,8 +789,8 @@ async function findComposerPoint(page: PageSession): Promise<{ x: number; y: num
   `);
 }
 
-async function focusComposer(page: PageSession) {
-  await runPageScript(page, `
+async function focusComposer(page: PageSession): Promise<boolean> {
+  return runPageScript<boolean>(page, `
     (() => {
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
@@ -708,16 +799,22 @@ async function focusComposer(page: PageSession) {
       };
       const editors = Array.from(document.querySelectorAll(${JSON.stringify(GEMINI_COMPOSER_SELECTOR)}));
       const visibleEditors = editors.filter(visible);
-      const target = visibleEditors.find((el) => el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox')
-        || visibleEditors[0];
-      if (target) {
-        target.focus();
+      const target = visibleEditors.find((el) => {
+        const editable = el.isContentEditable || el.tagName === 'TEXTAREA' || el.getAttribute('role') === 'textbox';
+        return editable && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true';
+      });
+      if (!target) return false;
+      target.focus();
+      if (typeof target.setSelectionRange === 'function') {
+        target.setSelectionRange(0, target.value.length);
+      } else {
         const range = document.createRange();
         range.selectNodeContents(target);
         const sel = window.getSelection();
         sel.removeAllRanges();
         sel.addRange(range);
       }
+      return document.activeElement === target;
     })()
   `);
 }
