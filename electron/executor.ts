@@ -25,7 +25,8 @@ import {
   isLocalDraftDoubaoConversationUrl,
   isGenerationReadyForShare,
   isPromptMovedOutOfComposer,
-  normalizeComparableText
+  normalizeComparableText,
+  selectLastConversationText
 } from "./doubao-page-state.js";
 import { toPublicApiRequest } from "./public-api.js";
 import {
@@ -571,8 +572,14 @@ export class DoubaoExecutor {
         this.database.refundQuota(account.id, request.model);
       }
       const diagnosticsDir = await captureExecutionDiagnostics(win, requestId);
+      const lastConversationText = await readLastConversationText(win);
       const suffix = diagnosticsDir ? `；诊断截图已保存到 ${diagnosticsDir}` : "";
-      await this.failRequest(request, errorMessage(error) + suffix, refundQuota);
+      const replySuffix = lastConversationText ? `；对话最后内容：${lastConversationText}` : "";
+      if (diagnosticsDir && lastConversationText) {
+        await fs.writeFile(path.join(diagnosticsDir, "last-message.txt"), lastConversationText, "utf8")
+          .catch(() => undefined);
+      }
+      await this.failRequest(request, errorMessage(error) + suffix + replySuffix, refundQuota);
       this.database.updateAccount({
         id: account.id,
         currentStatus: keepWindowOpen ? "login_required" : "idle"
@@ -2226,6 +2233,29 @@ async function hasSubmissionEvidenceOnPage(win: BrowserWindow, prompt: string) {
       });
     })()
   `);
+}
+
+/**
+ * 读取聊天区最后一条实质文本。优先限定在主内容区，排除侧栏、按钮和输入框；
+ * 只取叶级文本块，避免把整页导航或多条历史回复一起写进失败日志。
+ */
+async function readLastConversationText(win: BrowserWindow | null | undefined) {
+  if (!win || win.isDestroyed()) return null;
+  return runPageScript<string | null>(win, `
+    (() => {
+      const selectLastConversationText = ${selectLastConversationText.toString()};
+      const root = document.querySelector('main, [role="main"]') || document.body;
+      if (!root) return null;
+      const excluded = 'nav, aside, header, footer, button, input, textarea, select, ' +
+        '[contenteditable="true"], [role="textbox"], [role="button"], ' +
+        '[class*="sidebar"], [class*="composer"], [aria-hidden="true"], script, style, svg';
+      const blocks = Array.from(root.querySelectorAll('p, div, li, blockquote, pre'))
+        .filter((el) => !el.closest(excluded))
+        .filter((el) => !el.querySelector('p, div, li, blockquote, pre'))
+        .map((el) => el.innerText || "");
+      return selectLastConversationText(blocks);
+    })()
+  `).catch(() => null);
 }
 
 /**

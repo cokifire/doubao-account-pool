@@ -10,7 +10,8 @@ import { AppDatabase } from "./database.js";
 import { DoubaoExecutor } from "./executor.js";
 import { GeminiImageExecutor } from "./gemini-image-executor.js";
 import { toPublicApiRequest } from "./public-api.js";
-import { normalizeGenerateInput } from "./input-contract.js";
+import { normalizeGenerateInput, normalizeReferenceImagePaths } from "./input-contract.js";
+import { normalizeImageAspectRatioInput } from "./image-input-contract.js";
 import { buildFingerprintPreloadScript } from "./fingerprint.js";
 import {
   appTypeLabel,
@@ -33,7 +34,6 @@ import type {
   CookieImportResult,
   DoubaoModel,
   GenerateRequestBody,
-  ImageAspectRatio,
   ImageRequest
 } from "./types.js";
 import { getImage } from "./image-store.js";
@@ -352,9 +352,21 @@ class LocalApiServer {
         }
 
         const responseFormat = body.response_format === "b64_json" ? "b64_json" : "url";
-        const sizeResult = sizeToImageAspectRatio(typeof body.size === "string" ? body.size : "");
-        if (!sizeResult.ok) {
-          sendOpenAiError(response, 400, sizeResult.error, "invalid_request_error");
+        const ratioResult = normalizeImageAspectRatioInput({ size: body.size, aspect_ratio: body.aspect_ratio });
+        if (!ratioResult.ok) {
+          sendOpenAiError(response, 400, ratioResult.error, "invalid_request_error");
+          return;
+        }
+
+        const requestId = `gemini-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+
+        // 参考图：支持 OpenAI 风格 `image`（字符串 / 字符串数组 / [{url}]）与项目字段
+        // referenceImagePath / referenceImagePaths / referenceImageUrl，统一落地为本机路径。
+        let referenceImagePaths: string[];
+        try {
+          referenceImagePaths = await resolveImageReferencePaths(body, requestId);
+        } catch (error) {
+          sendOpenAiError(response, 400, errorMessageOf(error), "invalid_request_error");
           return;
         }
 
@@ -369,7 +381,6 @@ class LocalApiServer {
           return;
         }
 
-        const requestId = `gemini-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
         this.database.deductImageQuota(account.id);
         const created = this.database.createImageRequest({
           requestId,
@@ -377,11 +388,13 @@ class LocalApiServer {
           model: "gemini_image",
           accountId: account.id,
           status: "accepted",
-          message: "已接收，进入图片执行队列",
+          message: referenceImagePaths.length
+            ? `已接收（含 ${referenceImagePaths.length} 张参考图），进入图片执行队列`
+            : "已接收，进入图片执行队列",
           prompt,
-          referenceImagePaths: [],
+          referenceImagePaths,
           callbackUrl: null,
-          aspectRatio: sizeResult.aspectRatio
+          aspectRatio: ratioResult.aspectRatio
         });
         this.imageRequestExecutor.enqueue(requestId);
         this.database.appendOperationLog({
@@ -1121,6 +1134,105 @@ function localDateStr(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+/** 从 OpenAI 风格的 `image` 字段提取 URL / 路径字符串列表（字符串 / 字符串数组 / [{url}] / [{image_url:{url}}]）。 */
+function normalizeImageField(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  const entries: unknown[] = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : [];
+  const urls: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      if (entry.trim()) urls.push(entry.trim());
+      continue;
+    }
+    if (typeof entry === "object" && entry !== null) {
+      const obj = entry as Record<string, unknown>;
+      const nested = obj.image_url;
+      const candidate =
+        typeof obj.url === "string"
+          ? obj.url
+          : typeof nested === "string"
+            ? nested
+            : typeof nested === "object" && nested !== null
+              ? (nested as Record<string, unknown>).url
+              : undefined;
+      if (typeof candidate === "string" && candidate.trim()) urls.push(candidate.trim());
+    }
+  }
+  return urls;
+}
+
+/** 把单条参考图（http(s)/data URL 或本机绝对路径）落地为本机文件路径。 */
+async function resolveSingleReferenceImage(item: string, requestId: string, index: number): Promise<string> {
+  const trimmed = item.trim();
+  if (/^(https?:\/\/|data:)/i.test(trimmed)) {
+    return downloadReferenceImage(trimmed, requestId, index);
+  }
+  return trimmed;
+}
+
+/** 下载 http(s)/data URL 参考图到本机上传目录，返回绝对路径。 */
+async function downloadReferenceImage(source: string, requestId: string, index: number): Promise<string> {
+  let bytes: Buffer;
+  let contentType = "";
+  if (/^data:/i.test(source)) {
+    const comma = source.indexOf(",");
+    if (comma < 0) throw new Error("参考图 data URL 格式无效");
+    contentType = source.slice(5, comma).split(";")[0] || "";
+    bytes = Buffer.from(source.slice(comma + 1), "base64");
+  } else {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error(`参考图下载失败：HTTP ${response.status}`);
+    contentType = response.headers.get("content-type") || "";
+    bytes = Buffer.from(await response.arrayBuffer());
+  }
+  if (!bytes.length) throw new Error("参考图内容为空");
+  if (bytes.length > MAX_REFERENCE_IMAGE_BYTES) {
+    throw new Error(`参考图超过单张大小限制 ${MAX_REFERENCE_IMAGE_BYTES / (1024 * 1024)}M`);
+  }
+  const ext = extensionFromContentType(contentType) || ".png";
+  const uploadDir = path.join(app.getPath("userData"), "uploads", localDateStr());
+  await fs.mkdir(uploadDir, { recursive: true });
+  const imagePath = path.join(uploadDir, `${requestId}-reference-${index}${ext}`);
+  await fs.writeFile(imagePath, bytes);
+  return imagePath;
+}
+
+/** 汇总图片生成请求的参考图，统一解析为本地绝对路径列表（去重、限数量）。 */
+async function resolveImageReferencePaths(body: Record<string, unknown>, requestId: string): Promise<string[]> {
+  const candidates: string[] = [];
+
+  candidates.push(...normalizeImageField(body.image));
+
+  const singlePath = typeof body.referenceImagePath === "string" ? body.referenceImagePath.trim() : "";
+  if (singlePath) candidates.push(singlePath);
+
+  const refPaths = normalizeReferenceImagePaths(body.referenceImagePaths);
+  if (refPaths === null) {
+    throw new Error("referenceImagePaths must be an array or comma separated string");
+  }
+  candidates.push(...refPaths);
+
+  const refUrlsRaw = body.referenceImageUrl;
+  if (typeof refUrlsRaw === "string") {
+    candidates.push(...splitReferenceImagePaths(refUrlsRaw));
+  } else if (Array.isArray(refUrlsRaw)) {
+    for (const u of refUrlsRaw) {
+      if (typeof u === "string" && u.trim()) candidates.push(u.trim());
+    }
+  }
+
+  const unique = Array.from(new Set(candidates.filter(Boolean)));
+  if (unique.length > MAX_REFERENCE_IMAGES) {
+    throw new Error(`参考图数量超出限制，最多 ${MAX_REFERENCE_IMAGES} 张`);
+  }
+
+  const resolved: string[] = [];
+  for (let i = 0; i < unique.length; i += 1) {
+    resolved.push(await resolveSingleReferenceImage(unique[i], requestId, i));
+  }
+  return resolved;
+}
+
 async function prepareReferenceImage(
   body: Pick<GenerateRequestBody, "referenceImagePath" | "referenceImageUrl">,
   requestId: string
@@ -1234,26 +1346,6 @@ function sendOpenAiError(response: ServerResponse, statusCode: number, message: 
   sendJson(response, statusCode, {
     error: { message, type, param: null, code: null }
   });
-}
-
-type SizeResult =
-  | { ok: true; aspectRatio: ImageAspectRatio | null }
-  | { ok: false; error: string };
-
-/** 把 OpenAI 的 size（如 1024x1024）映射为 Gemini 画面比例。 */
-function sizeToImageAspectRatio(size: string): SizeResult {
-  if (!size) return { ok: true, aspectRatio: null };
-  const match = size.toLowerCase().match(/^(\d+)x(\d+)$/);
-  if (!match) return { ok: false, error: "size must be in WxH format, e.g. 1024x1024" };
-  const width = Number(match[1]);
-  const height = Number(match[2]);
-  if (width <= 0 || height <= 0) return { ok: false, error: "invalid size" };
-
-  let aspectRatio: ImageAspectRatio;
-  if (width === height) aspectRatio = "1:1";
-  else if (width > height) aspectRatio = "16:9";
-  else aspectRatio = "9:16";
-  return { ok: true, aspectRatio };
 }
 
 /** 轮询图片任务直到结束；超时抛错。 */

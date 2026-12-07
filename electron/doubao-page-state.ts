@@ -239,6 +239,22 @@ export function extractDoubaoFailureMessage(pageText: string) {
   return null;
 }
 
+/**
+ * 从按 DOM 顺序排列的聊天文本块中选出最后一条实质内容。
+ * 页面采集层负责排除侧栏、输入框、按钮等区域，这里再过滤时间戳和界面文案，
+ * 避免失败日志把“今天 12:07 / 对话 / 项目”当成豆包的最后回复。
+ */
+export function selectLastConversationText(textBlocks: string[]) {
+  const uiText = /^(?:今天|昨天|前天)?\s*\d{1,2}:\d{2}$|^(?:对话|项目|新对话|新工作任务|工作台|定时任务|资料库|下载电脑版|生成视频|发消息或按住空格说话(?:\.{3}|…)?|AI 生成可能有误\s*请核实)$/;
+  for (let index = textBlocks.length - 1; index >= 0; index -= 1) {
+    const text = (textBlocks[index] || "").replace(/\s+/g, " ").trim().slice(0, 4000);
+    if (text.length >= 6 && /[A-Za-z\u3400-\u9fff]/.test(text) && !uiText.test(text)) {
+      return text;
+    }
+  }
+  return null;
+}
+
 export function countTextOccurrences(text: string, needle: string) {
   if (!needle) return 0;
   let count = 0;

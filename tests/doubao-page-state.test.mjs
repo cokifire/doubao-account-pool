@@ -28,6 +28,7 @@ import {
   isPromptMovedOutOfComposer,
   isQuotaNotChargedFailure,
   promptSignature,
+  selectLastConversationText,
 } from '../dist-electron/doubao-page-state.js'
 
 test('rejects videos from conversations that do not belong to the current task', () => {
@@ -162,6 +163,27 @@ test('detects Doubao infringement and violation failures', () => {
 
   assert.equal(message, text)
   assert.equal(isQuotaNotChargedFailure(message), true)
+})
+
+test('returns the last conversation reply instead of timestamps or composer controls', () => {
+  const blocks = [
+    '新对话 工作台 定时任务 资料库',
+    '我将基于首帧生成一条 8 秒竖屏故事板视频。',
+    '确认后我再开始生成视频。',
+    '抱歉，由于版权相关限制，暂时无法创作对应的内容，换其他主题试试吧。',
+    '今天 12:07',
+    '对话',
+    '项目',
+    '发消息或按住空格说话...'
+  ]
+
+  assert.equal(
+    selectLastConversationText(blocks),
+    '抱歉，由于版权相关限制，暂时无法创作对应的内容，换其他主题试试吧。'
+  )
+  assert.equal(selectLastConversationText([]), null)
+  assert.equal(selectLastConversationText(['今天 12:07', '对话', '项目']), null)
+  assert.equal(selectLastConversationText(['  抱歉，由于版权相关限制，\n 暂时无法创作对应的内容。  ']), '抱歉，由于版权相关限制， 暂时无法创作对应的内容。')
 })
 
 test('detects common generation failure text', () => {

@@ -15,7 +15,9 @@ import {
 } from "./gemini-page-state.js";
 import {
   GEMINI_COMPOSER_SELECTOR,
-  GEMINI_FILE_INPUT_SELECTOR
+  GEMINI_FILE_INPUT_SELECTOR,
+  GEMINI_IMAGE_FILE_INPUT_SELECTOR,
+  GEMINI_UPLOAD_BUTTON_SELECTOR
 } from "./gemini-selectors.js";
 import { toPublicImageRequest } from "./public-api.js";
 import type { Account, ApiRequestStatus, AppSettings, ImageRequest } from "./types.js";
@@ -391,20 +393,49 @@ async function uploadReferenceImage(page: PageSession, imagePaths: string[]) {
     if (!stat?.isFile()) throw new Error(`参考图不存在：${resolvedPath}`);
   }
 
-  // 打开附件/上传菜单，再对出现的 file input 批量注入文件。
-  await clickByKeywords(page, ["上传", "添加图片", "附件", "Attach", "upload image", "image"]);
-  await wait(1000);
-
+  // 图片 file input 只有在点开「上傳與工具」菜单后才会出现在 DOM 里；先直接尝试注入，失败再点开菜单。
   if (await setFileInputs(page, resolvedPaths)) {
-    await wait(2000 + Math.min(resolvedPaths.length, 10) * 800);
+    await wait(2500 + Math.min(resolvedPaths.length, 10) * 800);
     return;
   }
 
-  throw new Error("没有找到 Gemini 页面的图片上传控件");
+  if (!(await clickUploadButton(page))) {
+    const controls = await describePageControls(page);
+    throw new Error(`未找到 Gemini 上传按钮。可见控件：${controls}`);
+  }
+  await wait(1200);
+
+  if (await setFileInputs(page, resolvedPaths)) {
+    await wait(2500 + Math.min(resolvedPaths.length, 10) * 800);
+    return;
+  }
+
+  const controls = await describePageControls(page);
+  throw new Error(`没有找到 Gemini 页面的图片上传控件。可见控件：${controls}`);
 }
 
 async function setFileInputs(page: PageSession, filePaths: string[]): Promise<boolean> {
+  // 优先注入图片专用 input（accept 含 image），避免误命中「文档/代码」类的隐藏 input。
+  if (await page.setFileInputFiles(GEMINI_IMAGE_FILE_INPUT_SELECTOR, filePaths)) return true;
   return page.setFileInputFiles(GEMINI_FILE_INPUT_SELECTOR, filePaths);
+}
+
+/** 点击加号上传按钮（simplified-input-menu 里的 gem-icon-button，与 enterImageMode 用同一个入口）。 */
+async function clickUploadButton(page: PageSession): Promise<boolean> {
+  return runPageScript<boolean>(page, `
+    (() => {
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 6 && rect.height > 6 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const picker = Array.from(document.querySelectorAll('simplified-input-menu gem-icon-button')).find(visible);
+      if (picker) { picker.click(); return true; }
+      const byLabel = Array.from(document.querySelectorAll(${JSON.stringify(GEMINI_UPLOAD_BUTTON_SELECTOR)})).find(visible);
+      if (byLabel) { byLabel.click(); return true; }
+      return false;
+    })()
+  `);
 }
 
 /** 进入图片生成模式：先点模型选择器展开菜单，再点「建立图像 / Create image」。 */

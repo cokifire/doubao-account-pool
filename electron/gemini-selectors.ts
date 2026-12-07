@@ -25,5 +25,19 @@ export const GEMINI_SEND_SELECTOR = [
 /** 文件上传 input：Gemini 点击附件/加号后出现。 */
 export const GEMINI_FILE_INPUT_SELECTOR = 'input[type="file"]';
 
+/** 图片专用 file input（accept 含 image，用于上传参考图）。 */
+export const GEMINI_IMAGE_FILE_INPUT_SELECTOR = 'input[type="file"][accept*="image"]';
+
+/**
+ * 上传入口按钮（加号）。Gemini 界面语言可能为繁中/简中/英文，按 aria-label 命中。
+ * 注意：不要匹配「新增」（Add），否则会误命中侧栏的「新增筆記本」。
+ */
+export const GEMINI_UPLOAD_BUTTON_SELECTOR = [
+  'button[aria-label*="上傳"]',
+  'button[aria-label*="上传"]',
+  'button[aria-label*="Upload"]',
+  'button[aria-label*="Attach"]'
+].join(", ");
+
 /** 结果区域里的图片：排除头像、图标等小图。 */
 export const GEMINI_RESULT_IMAGE_SELECTOR = 'img';
