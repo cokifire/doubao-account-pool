@@ -180,16 +180,19 @@ export class GeminiImageExecutor {
         await uploadReferenceImage(page, referenceImagePaths);
       }
 
-      // 指定比例时，先进入图片生成模式（点「建立图像」），再设置比例，最后输入提示词。
       if (request.aspectRatio) {
         await this.updateProgress(requestId, "running", "正在切换到图片生成模式");
         await enterImageMode(page);
-        await this.updateProgress(requestId, "running", `正在设置图片比例 ${request.aspectRatio}`);
-        await setImageAspectRatio(page, request.aspectRatio);
       }
 
       const baselineUrls = await collectPageImageUrls(page);
       await fillPrompt(page, request.prompt);
+
+      // Gemini 新版页面只有在提示词写入后才会显示图片比例控件。
+      if (request.aspectRatio) {
+        await this.updateProgress(requestId, "running", `正在设置图片比例 ${request.aspectRatio}`);
+        await setImageAspectRatio(page, request.aspectRatio);
+      }
 
       await this.updateProgress(requestId, "running", "正在提交 Gemini 图片生成");
 
