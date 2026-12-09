@@ -1804,45 +1804,11 @@ export function describeVideoParameters(request: VideoParameterRequest): string 
 }
 
 /**
- * 补发一次「生成视频」二次确认。
- *
- * 豆包有时不会直接开始生成，而是先回一段「视频生成参数确认」；这类确认
- * 没有按钮，只能像普通对话一样在输入框回复一个词再发送。判定是否要发由
- * shouldSendGenerationConfirmation 负责，这里只管把这条消息发出去。
+ * 豆包输入框把消息发出去的所有兜底方式，按可靠性从高到低排列。
+ * 主提示词提交与二次确认回复共用这一份，避免两边各自维护一套发送动作。
  */
-async function sendGenerationConfirmation(
-  win: BrowserWindow,
-  replyCount: number,
-  onProgress: (message: string) => Promise<void> | void
-) {
-  await onProgress?.(
-    `豆包回话里没有「本次生成将消耗每日免费额度」，正在补发二次确认「${DOUBAO_GENERATION_CONFIRM_REPLY}」（第 ${replyCount}/${DOUBAO_GENERATION_CONFIRM_MAX_REPLIES} 次）`
-  );
-
-  await fillPrompt(win, DOUBAO_GENERATION_CONFIRM_REPLY);
-
-  const sendPoint = await findComposerSendButtonPoint(win);
-  if (sendPoint) {
-    await sendMouseClick(win, sendPoint.x, sendPoint.y);
-  } else {
-    await sendKeyboard(win, "Enter");
-  }
-  await wait(1200);
-
-  // 输入框被清空说明回复真的发出去了；仍有残留就补一次回车再查一次。
-  if ((await inspectComposer(win, DOUBAO_GENERATION_CONFIRM_REPLY)).promptPresent) {
-    await sendKeyboard(win, "Enter");
-    await wait(1200);
-  }
-
-  if ((await inspectComposer(win, DOUBAO_GENERATION_CONFIRM_REPLY)).promptPresent) {
-    throw new Error(`回复 ${DOUBAO_GENERATION_CONFIRM_REPLY} 后输入框仍有内容，未能确认开始生成`);
-  }
-}
-
-async function submitPromptAndWait(win: BrowserWindow, model: DoubaoModel, prompt: string) {
-  const baselineText = await getPageText(win);
-  const attempts: Array<{ label: string; run: () => Promise<boolean> }> = [
+function composerSendAttempts(win: BrowserWindow): Array<{ label: string; run: () => Promise<boolean> }> {
+  return [
     {
       label: "Enter",
       run: async () => {
@@ -1878,6 +1844,50 @@ async function submitPromptAndWait(win: BrowserWindow, model: DoubaoModel, promp
       run: () => clickByKeywords(win, ["发送", "提交"])
     }
   ];
+}
+
+/**
+ * 补发一次「生成视频」二次确认。
+ *
+ * 豆包有时不会直接开始生成，而是先回一段「视频生成参数确认」；这类确认
+ * 没有按钮，只能像普通对话一样在输入框回复一个词再发送。判定是否要发由
+ * shouldSendGenerationConfirmation 负责，这里只管把这条消息发出去。
+ */
+async function sendGenerationConfirmation(
+  win: BrowserWindow,
+  replyCount: number,
+  onProgress: (message: string) => Promise<void> | void
+) {
+  await onProgress?.(
+    `豆包回话里没有「本次生成将消耗每日免费额度」，正在补发二次确认「${DOUBAO_GENERATION_CONFIRM_REPLY}」（第 ${replyCount}/${DOUBAO_GENERATION_CONFIRM_MAX_REPLIES} 次）`
+  );
+
+  await fillPrompt(win, DOUBAO_GENERATION_CONFIRM_REPLY);
+
+  const tried: string[] = [];
+  for (const attempt of composerSendAttempts(win)) {
+    // 上一轮发送可能把输入框清空但没真正发出（编辑器内部状态丢弃了文本），
+    // 重新填回再试下一种方式，避免发送空内容。
+    const composerBefore = await inspectComposer(win, DOUBAO_GENERATION_CONFIRM_REPLY);
+    if (!composerBefore.promptPresent && tried.length > 0) {
+      await fillPrompt(win, DOUBAO_GENERATION_CONFIRM_REPLY);
+    }
+    const didRun = await attempt.run();
+    if (!didRun) continue;
+    tried.push(attempt.label);
+    await wait(1200);
+    // 输入框被清空说明这条回复真的发出去了。
+    if (!(await inspectComposer(win, DOUBAO_GENERATION_CONFIRM_REPLY)).promptPresent) return;
+  }
+
+  throw new Error(
+    `回复 ${DOUBAO_GENERATION_CONFIRM_REPLY} 后输入框仍有内容，未能确认开始生成（已尝试 ${tried.join("、") || "无可用发送动作"}）`
+  );
+}
+
+async function submitPromptAndWait(win: BrowserWindow, model: DoubaoModel, prompt: string) {
+  const baselineText = await getPageText(win);
+  const attempts = composerSendAttempts(win);
 
   const tried: string[] = [];
   for (const attempt of attempts) {
