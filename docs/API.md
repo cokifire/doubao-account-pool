@@ -53,9 +53,10 @@ Content-Type: multipart/form-data
 
 生成请求固定执行最终 MP4 结果验证。去水印失败、平台不支持或没有取得可播放 MP4 时，任务状态为 `failed`。
 
-Gemini 账号与图片任务必须走代理。未在「配置管理 → Gemini 代理地址」中填写有效代理时，账号窗口与图片任务都会直接失败，不会直连。
 
 ## OpenAI 兼容图片生成接口
+
+Gemini 账号与图片任务必须走代理。未在「配置管理 → Gemini 代理地址」中填写有效代理时，账号窗口与图片任务都会直接失败，不会直连。
 
 ```http
 POST /v1/images/generations
@@ -82,11 +83,8 @@ Content-Type: application/json
 | `prompt` | 是 | 图片提示词 |
 | `model` | 否 | 固定 `gemini_image`（可省略） |
 | `n` | 否 | 图片数量，仅支持 `1` |
-| `size` | 否 | OpenAI 风格像素尺寸 `WIDTHxHEIGHT` 或 `auto`；映射到 Gemini 比例：`1:1`、`3:4`、`4:3`、`9:16`、`16:9`。标准尺寸 `1536x1024` / `1024x1536` 分别为 `16:9` / `9:16`，其他尺寸按最近比例映射。不传或 `auto` 时用 Gemini 默认 |
-| `aspect_ratio` | 否 | 本项目扩展字段，明确指定 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`；与 `size` 同时提供且不一致时返回 400 |
+| `size` | 否 | `WxH`，映射为比例：方形→`1:1`、横向→`16:9`、纵向→`9:16`；不传则用 Gemini 默认 |
 | `response_format` | 否 | `url`（默认）返回可访问 URL，或 `b64_json` 返回 base64 |
-
-推荐对比例有明确要求时同时传 `size` 与一致的 `aspect_ratio`，例如 `"size": "1024x1536", "aspect_ratio": "9:16"`。非标准尺寸的最近比例映射存在天然歧义，明确指定 `aspect_ratio` 可避免误解。
 
 成功时同步返回（接口会阻塞等待生成完成）：
 
