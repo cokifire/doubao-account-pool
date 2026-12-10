@@ -184,14 +184,24 @@ export class BrowserSession {
     await this.send("Target.disposeBrowserContext", { browserContextId }).catch(() => undefined);
   }
 
-  /** 在指定上下文里新建标签页，返回可独立通信的 PageSession。 */
-  async createPage(browserContextId: string | undefined, url: string, background = false): Promise<PageSession> {
+  /**
+   * 在指定上下文里新建标签页，返回可独立通信的 PageSession。
+   * 传入 proxyAuth 时先用 about:blank 建页、启用代理鉴权后再导航到目标地址，
+   * 避免目标页面首个请求在鉴权未就绪时就被 407 打回。
+   */
+  async createPage(
+    browserContextId: string | undefined,
+    url: string,
+    background = false,
+    proxyAuth?: { username: string; password: string }
+  ): Promise<PageSession> {
+    const initialUrl = proxyAuth ? "about:blank" : url;
     let result: CreateTargetResult;
     try {
       // 优先复用该上下文已有窗口（newWindow:false）。新建隐身上下文尚无窗口时会报
       // "no browser is open"，此时回退到 newWindow:true 为其创建第一个窗口。
       result = await this.send<CreateTargetResult>("Target.createTarget", {
-        url,
+        url: initialUrl,
         browserContextId,
         newWindow: false,
         background
@@ -199,7 +209,7 @@ export class BrowserSession {
     } catch (error) {
       if (String(error instanceof Error ? error.message : error).includes("no browser is open")) {
         result = await this.send<CreateTargetResult>("Target.createTarget", {
-          url,
+          url: initialUrl,
           browserContextId,
           newWindow: true,
           background
@@ -212,6 +222,10 @@ export class BrowserSession {
     const page = new PageSession(this.port, target.id, target.webSocketDebuggerUrl!);
     await page.connect();
     await page.enable();
+    if (proxyAuth) {
+      await page.enableProxyAuth(proxyAuth.username, proxyAuth.password);
+      await page.navigate(url);
+    }
     return page;
   }
 
@@ -240,6 +254,36 @@ export class PageSession {
     await this.connection.send("Page.enable", {});
     await this.connection.send("Runtime.enable", {});
     await this.connection.send("DOM.enable", {});
+  }
+
+  /**
+   * 让页面自动应答代理的鉴权挑战（407）。
+   *
+   * Fetch.enable 不带 patterns 会拦截所有请求（requestPaused），必须逐个
+   * continueRequest 放行，否则主文档请求会永远暂停、Page.navigate 也无法返回。
+   * handleAuthRequests 则让鉴权挑战走 authRequired 事件，这里只接管代理挑战并
+   * 回填凭据，网站自身的登录挑战交回浏览器默认流程。
+   */
+  async enableProxyAuth(username: string, password: string): Promise<void> {
+    await this.connection.send("Fetch.enable", { handleAuthRequests: true });
+    this.connection.on("Fetch.requestPaused", (params) => {
+      const p = params as { requestId?: string; responseStatusCode?: number; responseErrorReason?: string };
+      if (!p.requestId) return;
+      const atResponseStage = p.responseStatusCode !== undefined || p.responseErrorReason !== undefined;
+      const method = atResponseStage ? "Fetch.continueResponse" : "Fetch.continueRequest";
+      void this.connection.send(method, { requestId: p.requestId }).catch(() => undefined);
+    });
+    this.connection.on("Fetch.authRequired", (params) => {
+      const p = params as { requestId?: string; authChallenge?: { source?: string } };
+      if (!p.requestId) return;
+      const response =
+        p.authChallenge?.source === "Proxy"
+          ? { response: "ProvideCredentials", username, password }
+          : { response: "Default" };
+      void this.connection
+        .send("Fetch.continueWithAuth", { requestId: p.requestId, authChallengeResponse: response })
+        .catch(() => undefined);
+    });
   }
 
   send<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {

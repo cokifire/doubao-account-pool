@@ -30,6 +30,7 @@ interface AccountChrome {
   port: number;
   browser: BrowserSession;
   headless: boolean;
+  proxyAuth?: { username: string; password: string };
 }
 
 function findChromeExecutable(): string | null {
@@ -134,11 +135,17 @@ export class ChromePool {
       "about:blank"
     ];
 
+    let proxyAuth: { username: string; password: string } | undefined;
     if (this.settings) {
       const proxy = validateGeminiProxyUrl(this.settings.geminiProxyUrl);
       if (proxy.ok) {
+        // --proxy-server 不接受凭据（Chromium 会报 net::ERR_NO_SUPPORTED_PROXIES），
+        // 只注入 host:port，凭据在页面创建时通过 CDP 鉴权挑战回填。
         args.push(`--proxy-server=${proxy.rules}`);
         args.push(`--proxy-bypass-list=${GEMINI_PROXY_BYPASS}`);
+        if (proxy.username !== undefined && proxy.password !== undefined) {
+          proxyAuth = { username: proxy.username, password: proxy.password };
+        }
       }
     }
 
@@ -158,7 +165,7 @@ export class ChromePool {
     const browser = new BrowserSession(port, await browserWsUrl(port));
     await browser.connect();
 
-    const instance: AccountChrome = { child, port, browser, headless };
+    const instance: AccountChrome = { child, port, browser, headless, proxyAuth };
     this.instances.set(account.id, instance);
     log.info(`账号 ${account.id} Chrome 已就绪，端口 ${port}`);
     return instance;
@@ -178,13 +185,13 @@ export class ChromePool {
   /** 在账号的独立 Chrome 里打开一个标签页（调用方负责关闭）。 */
   async openPage(account: Account, url: string): Promise<PageSession> {
     const instance = await this.ensureChrome(account);
-    return instance.browser.createPage(undefined, url);
+    return instance.browser.createPage(undefined, url, false, instance.proxyAuth);
   }
 
   /** 打开一个有头标签页并断开 CDP（标签页保留给用户操作，如登录）。 */
   async openDetachedTab(account: Account, url: string): Promise<void> {
     const instance = await this.ensureChrome(account, false);
-    const page = await instance.browser.createPage(undefined, url);
+    const page = await instance.browser.createPage(undefined, url, false, instance.proxyAuth);
     page.detach();
   }
 
@@ -192,7 +199,7 @@ export class ChromePool {
   async detectLogin(account: Account): Promise<boolean> {
     try {
       const instance = await this.ensureChromeForBackgroundTask(account);
-      const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true);
+      const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true, instance.proxyAuth);
       try {
         const cookies = await page.getCookies();
         return hasLoginSessionCookies(account.appType, cookies.map((cookie) => cookie.name));
@@ -208,7 +215,7 @@ export class ChromePool {
   /** 向账号的持久 profile 写入一组 Cookie（导入浏览器导出的 JSON 时使用）。 */
   async setContextCookies(account: Account, cookies: NetworkCookie[]): Promise<number> {
     const instance = await this.ensureChromeForBackgroundTask(account);
-    const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true);
+    const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true, instance.proxyAuth);
     try {
       await page.setCookies(cookies);
       return cookies.length;

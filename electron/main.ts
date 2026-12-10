@@ -64,6 +64,13 @@ function applyGeminiProxyForAccount(ses: Electron.Session, settings: AppSettings
   ses.setProxy({ proxyRules: validation.rules, proxyBypassRules: GEMINI_PROXY_BYPASS });
 }
 
+/** 从当前配置里解析代理凭据（http/https 代理才有），用于应答 Electron 会话的 407 挑战。 */
+function geminiProxyCredentials(): { username: string; password: string } | null {
+  const validation = validateGeminiProxyUrl(db.getSettings().geminiProxyUrl);
+  if (!validation.ok || validation.username === undefined || validation.password === undefined) return null;
+  return { username: validation.username, password: validation.password };
+}
+
 async function applyAccountSession(account: Account): Promise<void> {
   const settings = db.getSettings();
   const ses = session.fromPartition(account.partition);
@@ -1393,6 +1400,14 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     log.initialize();
     db = new AppDatabase();
+    // 代理 407 挑战：只接管代理鉴权并回填凭据，网站自身的登录挑战交给默认流程。
+    app.on("login", (event, _webContents, _details, authInfo, callback) => {
+      if (!authInfo.isProxy) return;
+      const credentials = geminiProxyCredentials();
+      if (!credentials) return;
+      event.preventDefault();
+      callback(credentials.username, credentials.password);
+    });
     applyProxyToGeminiSessions();
     chromePool = new ChromePool();
     try {
