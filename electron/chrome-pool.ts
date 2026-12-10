@@ -29,6 +29,7 @@ interface AccountChrome {
   child: ChildProcess;
   port: number;
   browser: BrowserSession;
+  headless: boolean;
 }
 
 function findChromeExecutable(): string | null {
@@ -83,14 +84,37 @@ export class ChromePool {
     }
   }
 
-  private async ensureChrome(account: Account): Promise<AccountChrome> {
-    const existing = this.instances.get(account.id);
-    if (existing && (await this.isUp(existing.port))) return existing;
-    if (existing) this.instances.delete(account.id);
-    return this.launchAccountChrome(account);
+  private async stopChrome(accountId: number, instance: AccountChrome): Promise<void> {
+    this.instances.delete(accountId);
+    const exited = new Promise<void>((resolve) => instance.child.once("exit", () => resolve()));
+    try {
+      instance.child.kill();
+    } catch {
+      // ignore
+    }
+    instance.browser.close();
+    await Promise.race([exited, sleep(3000)]);
   }
 
-  private async launchAccountChrome(account: Account): Promise<AccountChrome> {
+  private async ensureChrome(account: Account, headless = !this.settings?.showExecutorWindow): Promise<AccountChrome> {
+    const existing = this.instances.get(account.id);
+    if (existing && (await this.isUp(existing.port))) {
+      if (existing.headless === headless) return existing;
+      await this.stopChrome(account.id, existing);
+    } else if (existing) {
+      this.instances.delete(account.id);
+      existing.browser.close();
+    }
+    return this.launchAccountChrome(account, headless);
+  }
+
+  /** 登录检测和 Cookie 写入复用已有实例，避免把用户正在登录的有头浏览器切回无头。 */
+  private async ensureChromeForBackgroundTask(account: Account): Promise<AccountChrome> {
+    const existing = this.instances.get(account.id);
+    return this.ensureChrome(account, existing?.headless ?? !this.settings?.showExecutorWindow);
+  }
+
+  private async launchAccountChrome(account: Account, headless: boolean): Promise<AccountChrome> {
     const chrome = findChromeExecutable();
     if (!chrome) throw new Error("未找到 Chrome / Edge 可执行文件，无法用真实浏览器执行 Gemini");
 
@@ -118,7 +142,10 @@ export class ChromePool {
       }
     }
 
-    log.info(`启动 Gemini 账号 ${account.id} 的真实 Chrome（独立 profile）`);
+    // 任务默认无头执行；真实浏览器登录始终使用有头模式。
+    if (headless) args.push("--headless=new");
+
+    log.info(`启动 Gemini 账号 ${account.id} 的真实 Chrome（独立 profile，${headless ? "无头" : "有头"}）`);
     const child = spawn(chrome, args, { stdio: "ignore" });
     child.on("exit", (code, signal) => {
       log.warn(`账号 ${account.id} Chrome 进程退出 code=${code} signal=${signal}`);
@@ -131,7 +158,7 @@ export class ChromePool {
     const browser = new BrowserSession(port, await browserWsUrl(port));
     await browser.connect();
 
-    const instance: AccountChrome = { child, port, browser };
+    const instance: AccountChrome = { child, port, browser, headless };
     this.instances.set(account.id, instance);
     log.info(`账号 ${account.id} Chrome 已就绪，端口 ${port}`);
     return instance;
@@ -154,16 +181,17 @@ export class ChromePool {
     return instance.browser.createPage(undefined, url);
   }
 
-  /** 打开一个标签页并断开 CDP（标签页保留给用户操作，如登录）。 */
+  /** 打开一个有头标签页并断开 CDP（标签页保留给用户操作，如登录）。 */
   async openDetachedTab(account: Account, url: string): Promise<void> {
-    const page = await this.openPage(account, url);
+    const instance = await this.ensureChrome(account, false);
+    const page = await instance.browser.createPage(undefined, url);
     page.detach();
   }
 
   /** 按登录 Cookie 组合判断账号是否已登录（用后台标签页，不抢焦点、不产生可见标签页）。 */
   async detectLogin(account: Account): Promise<boolean> {
     try {
-      const instance = await this.ensureChrome(account);
+      const instance = await this.ensureChromeForBackgroundTask(account);
       const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true);
       try {
         const cookies = await page.getCookies();
@@ -179,7 +207,7 @@ export class ChromePool {
 
   /** 向账号的持久 profile 写入一组 Cookie（导入浏览器导出的 JSON 时使用）。 */
   async setContextCookies(account: Account, cookies: NetworkCookie[]): Promise<number> {
-    const instance = await this.ensureChrome(account);
+    const instance = await this.ensureChromeForBackgroundTask(account);
     const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true);
     try {
       await page.setCookies(cookies);
