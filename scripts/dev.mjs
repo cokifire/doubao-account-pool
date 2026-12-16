@@ -37,7 +37,75 @@ function isAlive(pid) {
   }
 }
 
+// 同步等待（毫秒级）。启动期等待旧进程彻底退出、端口释放用，避免忙轮询。
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// 按进程树整体终止（与 stop.mjs 同一套终止方式）。
+function killTree(pid) {
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { stdio: "ignore" });
+  } else {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // 进程已退出，忽略。
+      }
+    }
+  }
+}
+
+// 判断 PID 当前对应进程的身份，用于启动时区分三种情况：
+//   "ours"    —— 残留的本项目 dev 进程树根（可安全自动清理）
+//   "other"   —— PID 已被系统复用为无关进程（不能误杀，只覆盖 PID 文件）
+//   "unknown" —— 查询失败，无法确认（保守处理）
+function classifyProcess(pid) {
+  let out = null;
+  if (process.platform === "win32") {
+    // 优先 PowerShell（Win11 24H2 起已移除 wmic），失败退回 wmic。
+    const ps = spawnSync(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command",
+        `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+      { encoding: "utf8" }
+    );
+    if (ps.status === 0) {
+      out = (ps.stdout || "").trim();
+    } else {
+      const wmic = spawnSync("wmic", [
+        "process", "where", `ProcessId=${pid}`, "get", "CommandLine"
+      ], { encoding: "utf8" });
+      if (wmic.status === 0) out = wmic.stdout || "";
+    }
+  } else {
+    try {
+      out = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    } catch {
+      out = null;
+    }
+  }
+
+  if (out === null) return "unknown";
+  // 本启动器固定以 `npm-run-all -p dev:renderer dev:electron` 启动子进程树，
+  // 以此作为「确实是本项目 dev 进程」的指纹。
+  return out.includes("npm-run-all") && out.includes("dev:electron") ? "ours" : "other";
+}
+
+// 等待进程退出，超时返回。taskkill /F 是同步的，这里再等进程/端口彻底释放，
+// 避免新的 vite 端口被占用。
+function waitForExit(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && isAlive(pid)) {
+    sleepSync(100);
+  }
+}
+
 // 避免重复启动覆盖 PID 文件，导致旧进程变成无法精确停止的孤儿。
+// 上次未正常关闭时，这里自动识别并清理残留，而不是直接报错阻断启动。
 if (existsSync(PID_FILE)) {
   let oldPid = 0;
   try {
@@ -46,8 +114,22 @@ if (existsSync(PID_FILE)) {
     // 内容损坏，忽略，直接覆盖。
   }
   if (oldPid > 0 && isAlive(oldPid)) {
-    console.error(`检测到已有 dev 进程在运行（PID ${oldPid}），请先执行 npm stop 再启动。`);
-    process.exit(1);
+    const state = classifyProcess(oldPid);
+    if (state === "ours") {
+      console.error(`检测到残留的 dev 进程（PID ${oldPid}），自动停止后重新启动。`);
+      killTree(oldPid);
+      waitForExit(oldPid, 3000);
+    } else if (state === "other") {
+      console.error(`PID 文件中的进程 ${oldPid} 已不是本项目 dev 进程，忽略并继续启动。`);
+    } else if (isAlive(oldPid)) {
+      console.error(`检测到进程 ${oldPid} 仍在运行但无法确认身份，请先执行 npm stop 再启动。`);
+      process.exit(1);
+    }
+  }
+  try {
+    unlinkSync(PID_FILE);
+  } catch {
+    // 已不存在，忽略。
   }
 }
 
@@ -80,18 +162,8 @@ function cleanup() {
   }
 }
 
-function shutdown(signal) {
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
-      stdio: "ignore"
-    });
-  } else {
-    try {
-      process.kill(-child.pid, signal);
-    } catch {
-      // 子进程组可能已退出，忽略。
-    }
-  }
+function shutdown() {
+  killTree(child.pid);
   cleanup();
   process.exit(0);
 }
@@ -113,5 +185,5 @@ child.on("exit", (code, signal) => {
 
 // 兜底：终端 Ctrl+C / 外部终止时清理 PID 文件并停止子进程树。
 process.on("exit", cleanup);
-process.on("SIGINT", () => shutdown("SIGTERM"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown());
+process.on("SIGTERM", () => shutdown());
