@@ -92,6 +92,8 @@ export interface AppSettings {
   maxConcurrentAccounts: number;
   retryCount: number;
   autoRemoveWatermark: boolean;
+  /** 使用本地 scripts/nowatermark_downloader.py 解析，而非远程去水印接口。 */
+  localWatermarkEnabled: boolean;
   watermarkApiUrl: string;
   watermarkApiToken: string;
   outputDir: string;

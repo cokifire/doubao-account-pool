@@ -1,5 +1,6 @@
 import { appSiteHostRegExpSource } from "./app-site.js";
 import type { AppSettings } from "./types.js";
+import { resolveLocalCleanVideoUrl } from "./watermark-local.js";
 
 const VIDEO_URL_KEYS = [
   "cleanVideoUrl",
@@ -30,6 +31,7 @@ type WatermarkRetryCallback = (info: WatermarkRetryInfo) => void | Promise<void>
 
 export interface WatermarkResolveOptions {
   maxAttempts?: number;
+  localResolver?: (shareUrl: string) => Promise<string>;
 }
 
 export function getWatermarkRetryDelays(
@@ -57,7 +59,10 @@ export async function resolveCleanVideoUrl(
   onRetry?: WatermarkRetryCallback,
   options: WatermarkResolveOptions = {}
 ) {
-  if (!settings.watermarkApiToken.trim()) {
+  if (settings.localWatermarkEnabled && !isValidDoubaoShareUrl(shareUrl)) {
+    throw new Error("仅支持豆包或 Dola 分享链接进行本地解析");
+  }
+  if (!settings.localWatermarkEnabled && !settings.watermarkApiToken.trim()) {
     throw new Error("未配置去水印 Token，无法返回可用视频");
   }
 
@@ -69,7 +74,7 @@ export async function resolveCleanVideoUrl(
     if (delayMs) await wait(delayMs);
 
     try {
-      return await resolveCleanVideoUrlOnce(settings, shareUrl);
+      return await resolveCleanVideoUrlOnce(settings, shareUrl, options.localResolver);
     } catch (error) {
       lastError = error;
       if (!isRetryableWatermarkError(error) || attempt === retryDelays.length - 1) {
@@ -89,7 +94,20 @@ export async function resolveCleanVideoUrl(
   throw lastError;
 }
 
-async function resolveCleanVideoUrlOnce(settings: AppSettings, shareUrl: string) {
+async function resolveCleanVideoUrlOnce(
+  settings: AppSettings,
+  shareUrl: string,
+  localResolver?: (shareUrl: string) => Promise<string>
+) {
+  if (settings.localWatermarkEnabled) {
+    const cleanVideoUrl = await (localResolver || resolveLocalCleanVideoUrl)(shareUrl);
+    if (!isMp4VideoUrl(cleanVideoUrl)) {
+      throw new Error("本地去水印解析失败：脚本没有返回有效 MP4 视频地址");
+    }
+    await verifyPlayableVideoUrl(cleanVideoUrl);
+    return cleanVideoUrl;
+  }
+
   const apiUrl = `${settings.watermarkApiUrl}?url=${encodeURIComponent(shareUrl)}`;
   const upstream = await fetch(apiUrl, {
     headers: { Authorization: settings.watermarkApiToken },

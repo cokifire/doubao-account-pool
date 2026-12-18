@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrentAccounts: 4,
   retryCount: 1,
   autoRemoveWatermark: true,
+  localWatermarkEnabled: false,
   watermarkApiUrl: "https://nologo.code24.top/api/water-mask/parse",
   watermarkApiToken: "",
   outputDir: ""
@@ -57,6 +58,10 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
 function asBoolean(value: unknown, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
   if (value === undefined || value === null) return fallback;
+  if (typeof value === "string") {
+    if (value.trim().toLowerCase() === "false" || value.trim() === "0") return false;
+    if (value.trim().toLowerCase() === "true" || value.trim() === "1") return true;
+  }
   return Boolean(value);
 }
 
@@ -112,6 +117,7 @@ export function normalizeSettings(raw: Record<string, unknown>): AppSettings {
     ),
     retryCount: clampNumber(raw.retryCount, RETRY_COUNT_RANGE.min, RETRY_COUNT_RANGE.max, DEFAULT_SETTINGS.retryCount),
     autoRemoveWatermark: asBoolean(raw.autoRemoveWatermark, DEFAULT_SETTINGS.autoRemoveWatermark),
+    localWatermarkEnabled: asBoolean(raw.localWatermarkEnabled, DEFAULT_SETTINGS.localWatermarkEnabled),
     watermarkApiUrl: asText(raw.watermarkApiUrl, DEFAULT_SETTINGS.watermarkApiUrl),
     watermarkApiToken: typeof raw.watermarkApiToken === "string" ? raw.watermarkApiToken : DEFAULT_SETTINGS.watermarkApiToken,
     outputDir: typeof raw.outputDir === "string" ? raw.outputDir : DEFAULT_SETTINGS.outputDir

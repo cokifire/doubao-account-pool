@@ -61,6 +61,14 @@ test('normalizes non-string text fields', () => {
   assert.equal(settings.doubaoChatUrl, DEFAULT_SETTINGS.doubaoChatUrl)
 })
 
+test('local watermark parsing defaults off and preserves explicit choices', () => {
+  assert.equal(normalizeSettings({}).localWatermarkEnabled, false)
+  assert.equal(normalizeSettings({ localWatermarkEnabled: true }).localWatermarkEnabled, true)
+  assert.equal(normalizeSettings({ localWatermarkEnabled: 'true' }).localWatermarkEnabled, true)
+  assert.equal(normalizeSettings({ localWatermarkEnabled: 'false' }).localWatermarkEnabled, false)
+  assert.equal(normalizeSettings({ localWatermarkEnabled: 0 }).localWatermarkEnabled, false)
+})
+
 test('keeps gemini defaults and clamps image cost', () => {
   const settings = normalizeSettings({})
   assert.equal(settings.geminiChatUrl, DEFAULT_SETTINGS.geminiChatUrl)

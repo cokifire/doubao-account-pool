@@ -84,6 +84,7 @@ const settingsForm = reactive<AppSettings>({
   maxConcurrentAccounts: 4,
   retryCount: 1,
   autoRemoveWatermark: true,
+  localWatermarkEnabled: false,
   watermarkApiUrl: "https://nologo.code24.top/api/water-mask/parse",
   watermarkApiToken: "",
   outputDir: ""
@@ -1019,11 +1020,16 @@ onBeforeUnmount(() => {
             <input v-model="settingsForm.autoRemoveWatermark" type="checkbox" />
             默认自动过水印
           </label>
-          <label>
+          <label class="checkbox-line">
+            <input v-model="settingsForm.localWatermarkEnabled" type="checkbox" />
+            使用本地解析
+          </label>
+          <p class="form-hint">调用 scripts/nowatermark_downloader.py，需安装 Python 和 cryptography。</p>
+          <label v-if="!settingsForm.localWatermarkEnabled">
             <span>接口地址</span>
             <input v-model="settingsForm.watermarkApiUrl" />
           </label>
-          <label>
+          <label v-if="!settingsForm.localWatermarkEnabled">
             <span>接口 Token</span>
             <input v-model="settingsForm.watermarkApiToken" type="password" placeholder="nologo API Token" />
           </label>

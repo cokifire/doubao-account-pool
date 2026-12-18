@@ -7,6 +7,7 @@ import {
   isMp4VideoUrl,
   isRetryableWatermarkError,
   isValidDoubaoShareUrl,
+  resolveCleanVideoUrl,
   WATERMARK_RETRY_DELAYS_MS,
 } from '../dist-electron/watermark.js'
 
@@ -52,6 +53,42 @@ test('retries eventual-consistency failures from the watermark provider', () => 
 
 test('does not retry unsupported platforms', () => {
   assert.equal(isRetryableWatermarkError(new Error('去水印接口返回：平台暂不支持')), false)
+})
+
+test('local parsing does not require a remote token and still verifies the video', async () => {
+  const originalFetch = globalThis.fetch
+  const requestedUrls = []
+  const cleanUrl = 'https://cdn.example.com/local-result.mp4'
+  globalThis.fetch = async (url) => {
+    requestedUrls.push(String(url))
+    return new Response(new Uint8Array([1]), { status: 206, headers: { 'content-type': 'video/mp4' } })
+  }
+  try {
+    const resolved = await resolveCleanVideoUrl(
+      { localWatermarkEnabled: true, watermarkApiToken: '' },
+      'https://www.doubao.com/thread/test',
+      undefined,
+      { localResolver: async () => cleanUrl }
+    )
+    assert.equal(resolved, cleanUrl)
+    assert.deepEqual(requestedUrls, [cleanUrl])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('rejects non-Doubao URLs before invoking local parsing', async () => {
+  let called = false
+  await assert.rejects(
+    resolveCleanVideoUrl(
+      { localWatermarkEnabled: true, watermarkApiToken: '' },
+      'https://example.com/thread/test',
+      undefined,
+      { localResolver: async () => { called = true; return 'https://cdn.example.com/video.mp4' } }
+    ),
+    /仅支持豆包或 Dola 分享链接/
+  )
+  assert.equal(called, false)
 })
 
 test('uses a short first retry and bounded backoff', () => {

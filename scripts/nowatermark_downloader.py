@@ -283,13 +283,18 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     ap = argparse.ArgumentParser(
-        description="豆包 /thread/ 分享视频无水印原片下载器")
-    ap.add_argument("url", help="豆包分享链接, 如 https://www.doubao.com/thread/xxxx")
+        description="豆包 /thread/、/share/ 分享视频无水印原片下载器")
+    ap.add_argument("url", help="豆包/Dola 分享链接, 如 https://www.doubao.com/thread/xxxx")
     ap.add_argument("-o", "--output", help="输出文件路径(.mp4); 缺省自动命名")
+    ap.add_argument("--resolve-only", action="store_true",
+                    help="仅解析无水印直链, 在最后一行输出 JSON, 不下载文件")
     args = ap.parse_args()
 
-    if "/thread/" not in args.url:
-        sys.exit("错误: 仅支持 /thread/ 类型的公开分享链接。")
+    parts = urllib.parse.urlsplit(args.url)
+    if (parts.scheme not in ("http", "https")
+            or parts.hostname not in ("doubao.com", "www.doubao.com", "dola.com", "www.dola.com")
+            or not re.fullmatch(r"/(?:thread|share)/[A-Za-z0-9._~-]+(?:/.*)?", parts.path)):
+        sys.exit("错误: 仅支持豆包或 Dola 的 /thread/、/share/ 公开分享链接。")
 
     print(f"[1/5] 获取分享页: {args.url}")
     html = http_get(args.url).decode("utf-8", "ignore")
@@ -304,6 +309,10 @@ def main():
 
     print("[4/5] 解密 qAAB 令牌得到真实直链 ...")
     url, item = pick_nowatermark_url(data)
+    if args.resolve_only:
+        print(json.dumps({"cleanVideoUrl": url}, ensure_ascii=False))
+        return
+
     w, h = item.get("vwidth", 0), item.get("vheight", 0)
     print(f"      档位: quality={item.get('quality')} logo={item.get('logo_type')!r} "
           f"{w}x{h} 码率={item.get('bitrate')} 大小={item.get('size')}")

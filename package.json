@@ -48,6 +48,12 @@
       "dist-electron/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "scripts/nowatermark_downloader.py",
+        "to": "scripts/nowatermark_downloader.py"
+      }
+    ],
     "mac": {
       "target": [
         "dmg",
