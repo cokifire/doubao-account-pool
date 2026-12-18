@@ -57,6 +57,9 @@ test('recognizes the quota notice meaning Doubao actually started generating', (
   )
   // 文案可能被 DOM 拆行，空白不该影响判定。
   assert.equal(isDoubaoGenerationStarted('本次生成将消耗 每日免费额度。'), true)
+  assert.equal(isDoubaoGenerationStarted('视频已在后台生成 ，请稍候。'), true)
+  assert.equal(isDoubaoGenerationStarted('视频已在后台\n生成。'), true)
+  assert.equal(isDoubaoGenerationStarted('已开始后台生成这条 8 秒竖屏中式卧室竹帘纪实视频。'), true)
   // 「视频生成参数确认」面板代表还在等待确认，不是已开始生成。
   assert.equal(isDoubaoGenerationStarted('视频生成参数确认 确认后我再开始生成视频。'), false)
   assert.equal(isDoubaoGenerationStarted(''), false)
@@ -94,6 +97,7 @@ test('confirms on every poll without the quota notice, capped at five replies', 
   assert.equal(decide(DOUBAO_GENERATION_CONFIRM_MAX_REPLIES), false)
   // 豆包已经开始生成，就不再补确认。
   assert.equal(decide(0, '本次使用 Seedance 2.0 Mini 生成。本次生成将消耗每日免费额度。'), false)
+  assert.equal(decide(0, '视频已在后台生成 ，请稍候。'), false)
 })
 
 test('does not send a confirmation into a failed or already-generated task', () => {
@@ -449,7 +453,16 @@ test('detects the Doubao desktop-download prompt that can block sharing', () => 
 
 test('recognizes the completion text shown by Doubao video cards', () => {
   assert.equal(isDoubaoGenerationComplete('你的视频生成好了。'), true)
+  assert.equal(isDoubaoGenerationComplete('视频已生成（8 秒、9:16 竖屏，返回元数据为 720×1280 MP4）。'), true)
+  // 「已在后台生成中」是生成中状态，不是完成，不能误判。
+  assert.equal(isDoubaoGenerationComplete('这条视频已在后台生成中，暂时无法重复提交。'), false)
   assert.equal(isDoubaoGenerationComplete('视频生成已提交，预计等待 5 分钟。'), false)
+})
+
+test('detects the new "视频已生成（…）" completion wording as a new occurrence', () => {
+  const baseline = '视频生成参数确认 确认后我再开始生成视频。'
+  assert.equal(hasNewGenerationCompletion(`${baseline} 视频已生成（8 秒、9:16 竖屏）。`, baseline), true)
+  assert.equal(hasNewGenerationCompletion(`${baseline} 这条视频已在后台生成中，暂时无法重复提交。`, baseline), false)
 })
 
 test('only treats a newly added completion message as the current result', () => {

@@ -65,6 +65,16 @@ export function isConversationResultForCurrentTask(input: {
 /** 豆包真正开始生成视频时会在回话里带上这句额度提示，是「已开工」的强证据。 */
 export const DOUBAO_GENERATION_STARTED_TEXT = "本次生成将消耗每日免费额度";
 
+/**
+ * 「已开始生成」的全部文案变体。2026-12 豆包把额度提示换成了「后台生成」类文案，
+ * 老版本仍可能回旧文案，这里全部收进来，任一命中即认为已开工。
+ */
+const DOUBAO_GENERATION_STARTED_TEXTS = [
+  DOUBAO_GENERATION_STARTED_TEXT,
+  "视频已在后台生成",
+  "已开始后台生成"
+];
+
 /** 需要二次确认时回复的词：像普通对话一样发出去，豆包收到后才开始生成。 */
 export const DOUBAO_GENERATION_CONFIRM_REPLY = "生成视频";
 
@@ -85,20 +95,21 @@ export const DOUBAO_GENERATION_CONFIRM_RETRY_MS = 30000;
 export const DOUBAO_GENERATION_CONFIRM_MAX_REPLIES = 5;
 
 /**
- * 豆包回话里有没有「已开始生成」的额度文案。
+ * 豆包回话里有没有「已开始生成」的额度文案或后台生成提示。
  * 注意：本函数引用模块级常量，只在 Node 侧调用，**不要** toString() 注入页面。
  */
 export function isDoubaoGenerationStarted(pageText: string) {
   // 文案可能被 DOM 拆成多行/多节点，去掉全部空白再比。
-  return pageText.replace(/\s+/g, "").includes(DOUBAO_GENERATION_STARTED_TEXT);
+  const normalizedText = pageText.replace(/\s+/g, "");
+  return DOUBAO_GENERATION_STARTED_TEXTS.some((text) => normalizedText.includes(text));
 }
 
 /**
  * 是否要补发一次「生成视频」二次确认。
  *
  * 判定标准（2026-11-04 改）：不再去猜「视频生成参数确认」面板的文案，
- * 只要豆包回话里**没有**「本次生成将消耗每日免费额度」，就说明生成还没开始，
- * 每轮轮询都补一次确认，最多 5 次。
+ * 只要豆包回话里**没有**任何「已开始生成」文案（额度提示或后台生成提示），
+ * 就说明生成还没开始，每轮轮询都补一次确认，最多 5 次。
  *
  * 四道闸门：
  * - 提交后先等豆包回话稳定（宽限期），否则「没有文案」在头几秒恒成立会抢发；
@@ -142,13 +153,16 @@ export function isDoubaoDesktopDownloadPrompt(pageText: string) {
 
 export function isDoubaoGenerationComplete(pageText: string) {
   const text = pageText.replace(/\s+/g, " ").trim();
-  return /你的视频(?:已经|已)?生成好[了啦]|视频(?:已经|已)?生成(?:完成|成功|好[了啦])|生成视频(?:已经|已)?完成/.test(text);
+  return /你的视频(?:已经|已)?生成好[了啦]|视频(?:已经|已)?生成(?:完成|成功|好[了啦])|生成视频(?:已经|已)?完成|视频(?:已经|已)生成(?:[（(，,。．.：:]|$)/.test(text);
 }
 
 const GENERATION_COMPLETE_PATTERNS = [
   /你的视频(?:已经|已)?生成好[了啦]/g,
   /视频(?:已经|已)?生成(?:完成|成功|好[了啦])/g,
-  /生成视频(?:已经|已)?完成/g
+  /生成视频(?:已经|已)?完成/g,
+  // 2026-12 豆包新完成文案「视频已生成（8 秒、9:16 竖屏…）」。要求后面跟标点或结尾，
+  // 避免把「视频已生成中/已在后台生成中」这类生成中状态误判成完成。
+  /视频(?:已经|已)生成(?:[（(，,。．.：:]|$)/g
 ];
 
 export function hasNewGenerationCompletion(currentText: string, baselineText: string) {
