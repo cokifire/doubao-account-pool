@@ -193,6 +193,10 @@ test('returns the last conversation reply instead of timestamps or composer cont
 test('detects common generation failure text', () => {
   assert.equal(extractDoubaoFailureMessage('视频生成失败，请稍后再试。'), '视频生成失败，请稍后再试。')
   assert.equal(extractDoubaoFailureMessage('你的视频免费额度还有 2 次。'), null)
+  // 「你可能想问」建议问题/答案不是生成失败，不能被误判。
+  assert.equal(extractDoubaoFailureMessage('视频生成失败的常见原因有哪些？'), null)
+  assert.equal(extractDoubaoFailureMessage('视频生成失败后，如何查看具体的错误信息？'), null)
+  assert.equal(extractDoubaoFailureMessage('视频生成失败常见原因：额度或次数不足。'), null)
 })
 
 test('detects the exhausted daily free generation quota message', () => {
