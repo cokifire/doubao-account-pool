@@ -25,12 +25,38 @@ import { GEMINI_PROXY_BYPASS, validateGeminiProxyUrl } from "./gemini-proxy.js";
 import { authUrlForAppType, hasLoginSessionCookies } from "./app-site.js";
 import type { Account, AppSettings } from "./types.js";
 
+/**
+ * 在真实 Chrome 页面上下文里（经 `--proxy-server` 走代理出口）请求公开 IP 地理库，
+ * 取回代理出口 IP 对应的 IANA 时区。依次尝试多个来源，任一成功即返回，全部失败返回 null。
+ * 请求必须放进页面执行，才会走该账号 Chrome 的代理；主进程直连会拿到本机 IP 的时区。
+ */
+const TIMEZONE_RESOLVE_SCRIPT = `(async () => {
+  var endpoints = [
+    { url: "https://ipapi.co/json/", get: function (j) { return j && typeof j.timezone === "string" && j.timezone ? j.timezone : null; } },
+    { url: "https://ipinfo.io/json", get: function (j) { return j && typeof j.timezone === "string" && j.timezone ? j.timezone : null; } },
+    { url: "https://ipwho.is/", get: function (j) { return j && j.timezone && typeof j.timezone.id === "string" && j.timezone.id ? j.timezone.id : null; } }
+  ];
+  for (var i = 0; i < endpoints.length; i++) {
+    var ep = endpoints[i];
+    try {
+      var res = await fetch(ep.url, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) continue;
+      var data = await res.json();
+      var tz = ep.get(data);
+      if (tz) return tz;
+    } catch (e) {}
+  }
+  return null;
+})()`;
+
 interface AccountChrome {
   child: ChildProcess;
   port: number;
   browser: BrowserSession;
   headless: boolean;
   proxyAuth?: { username: string; password: string };
+  /** 该账号代理出口 IP 对应时区的解析结果（惰性解析一次，失败缓存为 null）。 */
+  timezonePromise?: Promise<string | null>;
 }
 
 function findChromeExecutable(): string | null {
@@ -182,16 +208,56 @@ export class ChromePool {
     }
   }
 
+  /**
+   * 解析该账号代理出口 IP 的时区并记忆为 Promise：并发调用共享同一次解析，
+   * 每个 Chrome 会话只解析一次，失败解析为 null 后不再重试（下次启动 Chrome 再解析）。
+   */
+  private resolveTimezone(account: Account, instance: AccountChrome): Promise<string | null> {
+    if (!instance.timezonePromise) {
+      instance.timezonePromise = this.lookupTimezone(instance).catch((error) => {
+        log.warn(`Gemini 账号 ${account.id} 时区解析失败，沿用操作系统时区：`, error instanceof Error ? error.message : error);
+        return null;
+      });
+    }
+    return instance.timezonePromise;
+  }
+
+  /** 用临时后台标签页执行地理库请求（走代理出口 IP），返回 IANA 时区字符串或 null。 */
+  private async lookupTimezone(instance: AccountChrome): Promise<string | null> {
+    const page = await instance.browser.createPage(undefined, "about:blank", true, instance.proxyAuth);
+    try {
+      const timezone = await Promise.race([
+        page.evaluate<string>(TIMEZONE_RESOLVE_SCRIPT),
+        sleep(15000).then(() => null)
+      ]);
+      return typeof timezone === "string" && /^[A-Za-z][A-Za-z0-9_+./-]*$/.test(timezone) ? timezone : null;
+    } finally {
+      await page.close().catch(() => undefined);
+    }
+  }
+
+  /** 创建标签页并应用账号时区覆盖（时区跟随代理出口 IP，而非操作系统）。 */
+  private async createPage(account: Account, instance: AccountChrome, url: string, background: boolean): Promise<PageSession> {
+    const timezone = await this.resolveTimezone(account, instance);
+    const page = await instance.browser.createPage(undefined, url, background, instance.proxyAuth);
+    if (timezone) {
+      await page.setTimezone(timezone).catch((error) => {
+        log.warn(`Gemini 账号 ${account.id} 应用时区 ${timezone} 失败：`, error instanceof Error ? error.message : error);
+      });
+    }
+    return page;
+  }
+
   /** 在账号的独立 Chrome 里打开一个标签页（调用方负责关闭）。 */
   async openPage(account: Account, url: string): Promise<PageSession> {
     const instance = await this.ensureChrome(account);
-    return instance.browser.createPage(undefined, url, false, instance.proxyAuth);
+    return this.createPage(account, instance, url, false);
   }
 
   /** 打开一个有头标签页并断开 CDP（标签页保留给用户操作，如登录）。 */
   async openDetachedTab(account: Account, url: string): Promise<void> {
     const instance = await this.ensureChrome(account, false);
-    const page = await instance.browser.createPage(undefined, url, false, instance.proxyAuth);
+    const page = await this.createPage(account, instance, url, false);
     page.detach();
   }
 
@@ -199,7 +265,7 @@ export class ChromePool {
   async detectLogin(account: Account): Promise<boolean> {
     try {
       const instance = await this.ensureChromeForBackgroundTask(account);
-      const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true, instance.proxyAuth);
+      const page = await this.createPage(account, instance, authUrlForAppType(account.appType), true);
       try {
         const cookies = await page.getCookies();
         return hasLoginSessionCookies(account.appType, cookies.map((cookie) => cookie.name));
@@ -215,7 +281,7 @@ export class ChromePool {
   /** 向账号的持久 profile 写入一组 Cookie（导入浏览器导出的 JSON 时使用）。 */
   async setContextCookies(account: Account, cookies: NetworkCookie[]): Promise<number> {
     const instance = await this.ensureChromeForBackgroundTask(account);
-    const page = await instance.browser.createPage(undefined, authUrlForAppType(account.appType), true, instance.proxyAuth);
+    const page = await this.createPage(account, instance, authUrlForAppType(account.appType), true);
     try {
       await page.setCookies(cookies);
       return cookies.length;

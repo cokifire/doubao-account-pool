@@ -256,6 +256,11 @@ export class PageSession {
     await this.connection.send("DOM.enable", {});
   }
 
+  /** 覆盖该页面的时区为指定 IANA 时区（与操作系统时区无关，用于跟随代理出口 IP）。 */
+  async setTimezone(timezone: string): Promise<void> {
+    await this.connection.send("Emulation.setTimezoneOverride", { timezoneId: timezone });
+  }
+
   /**
    * 让页面自动应答代理的鉴权挑战（407）。
    *
